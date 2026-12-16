@@ -142,16 +142,16 @@ jobs:
       - name: Open a facets-marketplace PR pinning this release
         # Points the mx entries in Facets-cloud/facets-marketplace's Claude and
         # Codex catalogs at the plugin tag and its commit, and opens a PR there.
-        # Needs FACETS_MARKETPLACE_TOKEN: a fine-grained token on
+        # Needs MARKETPLACE_TOKEN: a fine-grained token on
         # Facets-cloud/facets-marketplace with Contents and Pull requests
         # read/write. Without it the step skips with a notice.
         env:
-          GH_TOKEN: ${{ secrets.FACETS_MARKETPLACE_TOKEN }}
+          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
           TAG: ${{ steps.plugin_tag.outputs.tag }}
           SHA: ${{ steps.plugin_tag.outputs.sha }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice title=facets-marketplace not updated::FACETS_MARKETPLACE_TOKEN isn't set; pin mx to $TAG ($SHA) there by hand."
+            echo "::notice title=facets-marketplace not updated::MARKETPLACE_TOKEN isn't set; pin mx to $TAG ($SHA) there by hand."
             exit 0
           fi
           v="${GITHUB_REF_NAME#v}"
