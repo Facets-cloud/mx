@@ -120,7 +120,8 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           tag="plugin-v$v"
-          existing=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
+          # Peeled line (annotated tag) sorts after the plain one (lightweight).
+          existing=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -1 | cut -f1)
           if [ -n "$existing" ]; then
             echo "sha=$existing" >> "$GITHUB_OUTPUT"
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
