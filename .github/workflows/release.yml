@@ -110,3 +110,73 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "plugin $v"
           git push origin main
+      - name: Tag the plugin release
+        # The release tag's plugin.json still carries the previous version (the
+        # step above bumps it on main afterwards), so marketplaces pinned to the
+        # release tag show the wrong version. Commit the bump on top of the
+        # release commit and tag that plugin-vX. It holds exactly the release
+        # plus the version line. The release trigger (tags v*) ignores it.
+        id: plugin_tag
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          tag="plugin-v$v"
+          existing=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
+          if [ -n "$existing" ]; then
+            echo "sha=$existing" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -q "$GITHUB_SHA"
+          node -e '
+            const fs = require("fs"), f = "plugin/.claude-plugin/plugin.json", v = process.argv[1];
+            const p = JSON.parse(fs.readFileSync(f)); p.version = v;
+            fs.writeFileSync(f, JSON.stringify(p, null, 2) + "\n");
+          ' "$v"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -qam "plugin $v"
+          git tag -a "$tag" -m "mx plugin $v"
+          git push origin "refs/tags/$tag"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Open a facets-marketplace PR pinning this release
+        # Points the mx entries in Facets-cloud/facets-marketplace's Claude and
+        # Codex catalogs at the plugin tag and its commit, and opens a PR there.
+        # Needs FACETS_MARKETPLACE_TOKEN: a fine-grained token on
+        # Facets-cloud/facets-marketplace with Contents and Pull requests
+        # read/write. Without it the step skips with a notice.
+        env:
+          GH_TOKEN: ${{ secrets.FACETS_MARKETPLACE_TOKEN }}
+          TAG: ${{ steps.plugin_tag.outputs.tag }}
+          SHA: ${{ steps.plugin_tag.outputs.sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice title=facets-marketplace not updated::FACETS_MARKETPLACE_TOKEN isn't set; pin mx to $TAG ($SHA) there by hand."
+            exit 0
+          fi
+          v="${GITHUB_REF_NAME#v}"
+          branch="mx-$TAG"
+          repo=$(mktemp -d)
+          git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/Facets-cloud/facets-marketplace.git" "$repo"
+          cd "$repo"
+          node -e '
+            const fs = require("fs"), [tag, sha, v] = process.argv.slice(1);
+            for (const f of [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"]) {
+              const c = JSON.parse(fs.readFileSync(f));
+              const p = c.plugins.find(p => p.name === "mx");
+              if (!p) throw new Error("no mx entry in " + f);
+              p.source.ref = tag; p.source.sha = sha;
+              if ("version" in p) p.version = v;
+              fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n");
+            }
+          ' "$TAG" "$SHA" "$v"
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -qb "$branch"
+          git commit -qam "Bump mx to $v"
+          git push -q --force origin "$branch"
+          gh pr view "$branch" --repo Facets-cloud/facets-marketplace >/dev/null 2>&1 ||
+            gh pr create --repo Facets-cloud/facets-marketplace --base main --head "$branch" \
+              --title "Bump mx to $v" \
+              --body "Pins mx to \`$TAG\` at \`$SHA\` in both catalogs. Opened by the mx release workflow: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
