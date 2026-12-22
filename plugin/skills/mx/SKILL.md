@@ -62,8 +62,8 @@ switches it.
   cursor included. Before a borrow mx waits for the user to stop typing
   (up to 3 s). If they don't, the step fails with "the user is typing";
   wait a moment and retry that step once, and if it fails again tell the
-  user or switch to `front`. A border with a spinner and the current step
-  marks the app's window. Use this unless
+  user or switch to `front`. A border and a cursor with the current step
+  mark the app's window. Use this unless
   the user asks to see the work: "get the details from Slack and send them
   to Sam" runs in the background.
 - `front`: the user wants to see it ("show me", "do it in front of me",

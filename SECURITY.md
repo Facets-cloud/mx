@@ -36,7 +36,7 @@ holds the same grant.
 - **Permission prompts.** Buttons in macOS permission prompts are refused
   even with `confirm`, so an agent can't grant itself more access.
 - **Visible work.** While a session is open, a blue border marks the window
-  mx works in, and a pill or pointer shows each step.
+  mx works in, and a cursor or pill shows each step.
 - **Local only.** mx talks MCP on stdio to the app that started it. It
   listens on no port and sends nothing over the network. There is no
   telemetry.

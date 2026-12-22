@@ -9,6 +9,8 @@
 // below the target instead: above it, it would land over the sheet. When the target
 // window is fully covered, minimized or gone, the border hides and the pill moves to
 // the bottom of the main screen.
+// While the cursor (Cursor.swift) is on the target it carries the step instead of the pill;
+// the pill stays for toasts, Done and a target that is out of sight.
 // A 10 Hz poll of the window list follows moves, resizes and z-order changes. An AX
 // observer on the app's focused window moves the border to a new sheet, dialog or window
 // as soon as it takes focus, rather than at the next call.
@@ -103,6 +105,7 @@ final class Indicator {
     private var generation = 0
     private var border: NSWindow?
     private var waveWin: NSWindow?
+    private let cursor = Cursor()
     private let ring = CAShapeLayer()
     private let pill = CALayer()
     private let spinner = CAShapeLayer()
@@ -139,6 +142,15 @@ final class Indicator {
         tick()
     }
 
+    /// What the cursor says from the next setWave on, and where it goes (nil: it stays).
+    func point(at p: CGPoint?, _ bubble: Cursor.Bubble?, click: Bool = false) {
+        cursor.bubble = bubble
+        if let p { cursor.go(to: p, click: click) }
+    }
+
+    /// The bubble's text while it is on screen, for the self-test.
+    var cursorText: String? { cursor.shownText }
+
     /// The pill's text while it is on screen, for the self-test.
     var shownText: String? { waveWin?.isVisible == true ? label.string as? String : nil }
 
@@ -147,7 +159,7 @@ final class Indicator {
         timer?.invalidate(); timer = nil
         target = nil; wave = nil; hiddenWhy = nil
         follow(nil)
-        border?.orderOut(nil); waveWin?.orderOut(nil)
+        border?.orderOut(nil); waveWin?.orderOut(nil); cursor.reset()
         opaque()
     }
 
@@ -157,8 +169,7 @@ final class Indicator {
         let gen = generation
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = seconds
-            border?.animator().alphaValue = 0
-            waveWin?.animator().alphaValue = 0
+            for w in [border, waveWin, cursor.window] { w?.animator().alphaValue = 0 }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.generation == gen else { return }
@@ -170,8 +181,7 @@ final class Indicator {
     private func opaque() {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
-            border?.animator().alphaValue = 1
-            waveWin?.animator().alphaValue = 1
+            for w in [border, waveWin, cursor.window] { w?.animator().alphaValue = 1 }
         }
     }
 
@@ -179,7 +189,7 @@ final class Indicator {
         guard timer != nil else { return }
         let list = onScreenWindows()
         let me = getpid()
-        var frame: CGRect?, covered = true, below = false, inPlace = false, inFront: [CGRect] = []
+        var frame: CGRect?, covered = true, below = false, inPlace = false, cursorInPlace = false, inFront: [CGRect] = []
         var why: String? = target == nil ? nil : "the target window is not on screen (minimized, closed or on another Space)"
         if let target, let i = list.firstIndex(where: { $0.id == target }) {
             let t = list[i]
@@ -198,12 +208,13 @@ final class Indicator {
             let run = list[..<i].reversed().prefix { $0.pid == t.pid || $0.pid == me }.filter { $0.pid == t.pid }
             below = run.contains { !t.frame.contains($0.frame) }
             let mine = border.map { CGWindowID($0.windowNumber) }
-            if below {
-                inPlace = i + 1 < list.count && list[i + 1].id == mine
-            } else if let j = list.firstIndex(where: { $0.id == mine }), j < i {
-                // Above the target, with at most the app's windows inside its frame in between.
-                inPlace = list[(j + 1)..<i].allSatisfy { $0.pid == me || ($0.pid == t.pid && t.frame.contains($0.frame)) }
+            // Above the target, with at most the app's windows inside its frame in between.
+            func isAbove(_ id: CGWindowID?) -> Bool {
+                guard let j = list.firstIndex(where: { $0.id == id }), j < i else { return false }
+                return list[(j + 1)..<i].allSatisfy { $0.pid == me || ($0.pid == t.pid && t.frame.contains($0.frame)) }
             }
+            inPlace = below ? i + 1 < list.count && list[i + 1].id == mine : isAbove(mine)
+            cursorInPlace = isAbove(cursor.window.map { CGWindowID($0.windowNumber) })
         }
         borderBelow = below
         if why != hiddenWhy {
@@ -216,7 +227,17 @@ final class Indicator {
         } else {
             border?.orderOut(nil)
         }
-        guard let text = wave else { waveWin?.orderOut(nil); return }
+        // The cursor shows while its spot in the target can be seen there; the pill then only
+        // has a toast or Done to say, and the bubble waits for that (one tag at a time).
+        if let target, let frame, wave != nil { cursor.follow(target, frame) }
+        let onTarget = wave != nil && !covered && cursor.point.map { frame?.contains($0) ?? false } ?? false
+        if onTarget, let target {
+            let base = border.flatMap { $0.isVisible && !below ? CGWindowID($0.windowNumber) : nil } ?? target
+            cursor.show(above: base, reorder: !cursorInPlace, plain: icon != .spinner)
+        } else {
+            cursor.window?.orderOut(nil)
+        }
+        guard let text = wave, !(onTarget && icon == .spinner) else { waveWin?.orderOut(nil); return }
         layoutWave(text, under: covered ? nil : frame, inFront: inFront)
     }
 
@@ -237,7 +258,7 @@ final class Indicator {
     }
 
     private func makeBorder() -> NSWindow {
-        let w = overlayWindow()
+        let w = Indicator.overlayWindow()
         ring.fillColor = nil
         ring.strokeColor = accent.cgColor
         ring.lineWidth = 2.5
@@ -333,7 +354,7 @@ final class Indicator {
     }
 
     private func makeWave() -> NSWindow {
-        let w = overlayWindow()
+        let w = Indicator.overlayWindow()
         w.hasShadow = true
         pill.backgroundColor = accent.withAlphaComponent(0.92).cgColor
         pill.cornerRadius = 12
@@ -373,7 +394,7 @@ final class Indicator {
         return w
     }
 
-    private func overlayWindow() -> NSWindow {
+    static func overlayWindow() -> NSWindow {
         let w = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         w.isOpaque = false
         w.backgroundColor = .clear

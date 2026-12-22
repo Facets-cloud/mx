@@ -118,9 +118,27 @@ final class Tools {
     private var fresh: Walk?
     private var watcher: ChangeWatcher?
 
+    /// What the current call is about to do and where, for the cursor when it can't: set
+    /// once the call has a target app. `failure` is a batch step's own error.
+    var attempt: (text: String, frame: CGRect?)?
+    private var failure: String?
+
     // MARK: dispatch
 
     func call(_ name: String, _ args: [String: Any]) throws -> String {
+        attempt = nil
+        failure = nil
+        do { return try dispatch(name, args) } catch let e as MXError {
+            if !mode.inFront, let a = attempt {
+                let asking = e.rule != nil && e.message.contains("confirm=true")
+                let why = (failure ?? e.message).replacingOccurrences(of: "refused: ", with: "")
+                Overlay.shared.halt(asking: asking, asking && !a.text.isEmpty ? a.text + "?" : String(why.prefix(80)), at: a.frame)
+            }
+            throw e
+        }
+    }
+
+    private func dispatch(_ name: String, _ args: [String: Any]) throws -> String {
         if name == "_debug_diff" { return debugDiff(args) }
         if name == "_debug_settle" { return debugSettle(args) }
         if name == "_debug_gate" { return debugGate(args) }
@@ -301,6 +319,7 @@ final class Tools {
         let t = Tracked(id: win.flatMap(windowID), pid: system || ctx.windowQuery?.isEmpty == false ? nil : pid)
         tracked = t
         Overlay.shared.track(t.id, follow: t.pid)
+        attempt = ("", nil)
         // Front and watch modes keep the session's app in front, including when it moves to another app.
         if mode.inFront, ctx.regular, !activate(app) {
             throw MXError("could not bring \(app.localizedName ?? "the app") to the front")
@@ -328,7 +347,7 @@ final class Tools {
         ctx.st.interactive = args["interactive"] as? Bool ?? true
         ctx.st.scope = ctx.scope
         let lines = ctx.st.render(walkAll(roots, single: ctx.scope == .window))
-        show("Read \(ctx.name)", at: roots.first.flatMap(liveFrame))
+        show("Read \(ctx.name)", at: roots.first.flatMap(liveFrame), look: true)
         return header(ctx, roots, lines.count) + "\n" + format(lines)
     }
 
@@ -490,11 +509,12 @@ final class Tools {
 
     /// Points the overlay at a frame. In watch mode the pointer glides there (aiming near
     /// the middle, not on it) and this returns once it has arrived; otherwise it jumps.
-    /// One tag at a time, chosen by mode: the pointer in front and watch modes, the pill in
-    /// background mode (whichever app is frontmost). See `showMouse` for the one exception.
-    func show(_ verb: String, at frame: CGRect?, click: Bool = false) {
+    /// In background mode the cursor in the target window goes there without holding up the
+    /// step, and stays where it is for a step that only looks at the window (`look`).
+    func show(_ verb: String, at frame: CGRect?, click: Bool = false, look: Bool = false) {
+        attempt = (say(verb), look ? nil : frame)
         guard mode.inFront else {
-            Overlay.shared.status(title: title ?? "untitled", step: say(verb))
+            Overlay.shared.status(title: title ?? "untitled", step: say(verb), at: look ? nil : frame, click: click, look: look)
             return
         }
         guard mode == .watch else { Overlay.shared.act(say(verb), at: frame, click: click); return }
@@ -513,16 +533,8 @@ final class Tools {
         watchCursor = nil
     }
 
-    /// A step that moves the real mouse. In background mode the pointer shows only during a
-    /// borrow (endBorrow hides it again); without one it is a pill step like any other.
-    func showMouse(_ verb: String, at spot: CGRect) {
-        if mode.inFront { show(verb, at: spot, click: true); return }
-        if borrow != nil { Overlay.shared.act(say(verb), at: spot, click: true); return }
-        Overlay.shared.status(title: title ?? "untitled", step: say(verb))
-    }
-
     /// Between calls: "Working on: title" on the pointer in front and watch modes, else the
-    /// title in the pill.
+    /// bare cursor, or the title in the pill.
     private func idle() {
         if mode.inFront { Overlay.shared.idle("Working on: \(title ?? "untitled")"); return }
         Overlay.shared.hidePointer()
@@ -553,12 +565,12 @@ final class Tools {
         borrow = nil
         borrowNotes.append(b.end())
         audit.borrowMs += Int((now() - b.started) * 1000)
-        Overlay.shared.hidePointer()
         Overlay.shared.toast(b.toast)
     }
 
     private func perform(_ action: String, _ ctx: Ctx, _ args: [String: Any]) throws -> String {
         defer { if action != "click" && action != "read" { fresh = nil } }  // click keeps its own
+        attempt = ("", nil)
         switch action {
         case "click":
             return try click(ctx, try target(ctx, args), args)
@@ -606,6 +618,8 @@ final class Tools {
         let forceMouse = args["force_mouse"] as? Bool ?? false
         if n.isSecure { throw MXError("mx never touches password fields", rule: "secure field") }
         let label = n.name.isEmpty ? n.value : n.name
+        let verb = "\(action == "press" ? "Click" : action.capitalized) \u{201C}\(label.prefix(40))\u{201D}"
+        attempt = (say(verb), liveFrame(n.el))
         try clickGates(ctx, n, label, action: action, confirm: args["confirm"] as? Bool ?? false)
         let what = "\(action == "press" ? "clicked" : action) \(displayRole(n)) \(quote(label, 60))"
         if right || count > 1 || (forceMouse && action == "press") {
@@ -622,7 +636,7 @@ final class Tools {
             return what + " (clicked at \(Int(p.x)),\(Int(p.y)) with the real mouse)"
         }
         if actionNames(n.el).contains(axAction) {
-            show("\(action == "press" ? "Click" : action.capitalized) \u{201C}\(label.prefix(40))\u{201D}", at: liveFrame(n.el), click: true)
+            show(verb, at: liveFrame(n.el), click: true)
             // Rows, menu extras and web content often ignore AXPress, so a press there that
             // shows no effect falls back to return, then the mouse. Native controls keep
             // AXPress alone: their effect can be off screen (copy), and a retry would repeat it.
@@ -737,7 +751,7 @@ final class Tools {
             postMouseClick(at: p, right: right, count: count, hold: 70_000)
             return p
         }
-        showMouse(verb, at: spot)
+        show(verb, at: spot, click: true)
         let saved = CGEvent(source: nil)?.location
         postMouseClick(at: p, right: right, count: count, hold: 15_000)
         // A borrow puts the cursor back when it hands the front back, after the settle.
@@ -850,6 +864,7 @@ final class Tools {
         let w = ctx.regular ? try ctx.window() : nil
         let focused = try w.map { try focusForKeys(ctx, $0, n) }
             ?? copyAttr(ctx.appEl, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+        attempt = (say("Press \(combo)"), (n?.el ?? focused).flatMap(liveFrame))
         // Return in an open or save panel saves or opens a file; it can't send a message.
         let panel = w.map(isRemotePanel) ?? false
         if !confirm && isSubmitKey(k) && !panel, let why = submitGateReason(n?.el ?? focused) {
@@ -926,6 +941,7 @@ final class Tools {
     /// otherwise. A newline would go in as Return, which can send, so it needs confirm.
     /// `lineBreak` types each newline as that key instead (fill's fallback passes shift+return).
     private func typeInto(_ ctx: Ctx, _ n: Node, _ text: String, confirm: Bool, lineBreak: String? = nil) throws -> String {
+        attempt = (say("Type \(text.count) characters"), liveFrame(n.el))
         if !confirm && lineBreak == nil && text.contains(where: { $0.isNewline }) {
             throw MXError("refused: the text has a newline, and typed key by key it is a Return, which can send it; " +
                 "ask the user, then pass confirm=true (or use shift+return between lines)", rule: "newline gate")
@@ -1015,6 +1031,7 @@ final class Tools {
                     }
                 } catch let e as MXError {
                     rule = e.rule
+                    self.failure = e.message
                     failure = "step \(i + 1)/\(steps.count) (\(s["action"] as? String ?? "?")) failed: \(e.message). Ran \(i) of \(steps.count) steps."
                     break
                 }
