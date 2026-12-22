@@ -5,6 +5,11 @@
 import AppKit
 import QuartzCore
 
+/// The user's Reduce Motion setting. MX_FORCE_REDUCE_MOTION=1 turns it on for the self-test.
+private var reduceMotion: Bool {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || ProcessInfo.processInfo.environment["MX_FORCE_REDUCE_MOTION"] == "1"
+}
+
 final class Cursor {
     enum Look {
         case acting, asking, stopped
@@ -58,7 +63,7 @@ final class Cursor {
     func go(to p: CGPoint, click: Bool) {
         let p = CGPoint(x: p.x.rounded(), y: p.y.rounded())
         rippling?.removeFromSuperlayer()  // the last click's ripple stays behind, not carried along
-        if let from = point, from != p, window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if let from = point, from != p, window?.isVisible == true, !reduceMotion {
             glideEnd = now() + 0.25
             point = p
             draw()
@@ -195,7 +200,7 @@ final class Cursor {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1; fade.toValue = 0
         let group = CAAnimationGroup()
-        group.animations = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? [fade] : [scale, fade]
+        group.animations = reduceMotion ? [fade] : [scale, fade]
         group.duration = 0.45
         group.timingFunction = CAMediaTimingFunction(name: .easeOut)
         ring.add(group, forKey: "ripple")

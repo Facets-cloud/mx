@@ -504,6 +504,37 @@ let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.
 """
 
 
+def motion_group():
+    """The background cursor glides between two buttons 330 pt apart; with Reduce Motion (forced
+    for the mx process, the user's setting is left alone) it is only ever at the start or the end."""
+    app, binary = build_app("MXLate", LATE_APP)
+    subprocess.run(["open", "-g", "-n", app], check=True)
+    w = {"app": "MXLate", "role": "button"}
+    try:
+        for forced in (False, True):
+            c = Client(env={"MX_FORCE_REDUCE_MOTION": "1"} if forced else None)
+            c.request("initialize", {"protocolVersion": "2025-06-18"})
+            c.call("start", title="mx motion check", mode="background")
+            c.call("click", name="Wait 200", **w)
+            js = SAMPLER.replace("[w.kCGWindowBounds.Width,", "[w.kCGWindowBounds.Y, w.kCGWindowBounds.Width,").replace("delay(0.02)", "delay(0.005)")
+            p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", js % (c.p.pid, 4000)], stdout=subprocess.PIPE, text=True)
+            time.sleep(2)  # osascript start-up, slow on a busy Mac
+            c.call("click", name="Wait 420", **w)
+            samples = json.loads(p.communicate(timeout=15)[0] or "[]")
+            ys = [y for _, ws in samples for y, wd, ht in ws if overlay_kind(wd, ht, screen_size()) in ("cursor", "bare")]
+            c.call("done", summary="motion check")
+            c.close()
+            name = "Reduce Motion: the cursor jumps" if forced else "motion: the cursor glides"
+            if not ys:
+                not_run(name, "the test window is not on screen (another Space?)")
+                continue
+            between = sorted({y for y in ys if min(ys[0], ys[-1]) + 2 < y < max(ys[0], ys[-1]) - 2})
+            check(name, abs(ys[0] - ys[-1]) > 250 and bool(between) != forced, (ys[0], ys[-1], between))
+    finally:
+        subprocess.run(["pkill", "-f", binary])
+        subprocess.run(["rm", "-rf", "--", app])
+
+
 def web_press_group():
     """One click on a web button that reacts slowly (350 to 800 ms) triggers it once; one that
     ignores AXPress still gets return, then the mouse.
@@ -2726,7 +2757,7 @@ ONLY = {"protocol": protocol_checks, "settle": settle_checks, "diff": with_clien
         "audit": audit_checks, "finder": finder_rename_group, "drag": drag_target_group,
         "placement": with_client(pill_place_checks), "donepill": done_pill_group,
         "fix22rules": with_client(fix22_rule_checks), "fix23rules": with_client(press_effect_checks),
-        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group, "web": web_press_group}
+        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group, "web": web_press_group, "motion": motion_group}
 
 
 if __name__ == "__main__":
