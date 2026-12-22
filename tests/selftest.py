@@ -431,6 +431,78 @@ def press_checks():
         os.remove(path)
 
 
+LATE_APP = """
+import AppKit
+final class D: NSObject, NSApplicationDelegate {
+  var w: NSWindow!; let label = NSTextField(labelWithString: "never")
+  @objc func late(_ b: NSButton) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Double(b.tag) / 1000) { self.label.stringValue = "at \\(Date().timeIntervalSince1970)" }
+  }
+  func applicationDidFinishLaunching(_ n: Notification) {
+    w = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 420, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+    w.title = "MXLate"
+    for i in 0..<12 {
+      let b = NSButton(title: "Wait \\(200 + i * 20)", target: self, action: #selector(late)); b.tag = 200 + i * 20
+      b.frame = NSRect(x: 20, y: 20 + i * 30, width: 120, height: 24); w.contentView!.addSubview(b)
+    }
+    label.frame = NSRect(x: 160, y: 20, width: 240, height: 20); w.contentView!.addSubview(label)
+    for i in 0..<300 {  // a big window: one walk takes 30 ms or so
+      let t = NSTextField(labelWithString: "row"); t.frame = NSRect(x: 160 + i % 10 * 25, y: 50 + i / 10 * 12, width: 24, height: 12); w.contentView!.addSubview(t)
+    }
+    w.orderFrontRegardless()
+  }
+}
+let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.delegate = d; a.run()
+"""
+
+
+def late_effect_group():
+    """A press whose effect lands around the end of mx's patience (200 to 420 ms) in a small app
+    built here: whatever changed 15 ms or more before the reply is in it, and never next to
+    "no visible effect"."""
+    app = os.path.join(ROOT, "tests", "scratch", "MXLate.app")
+    macos = os.path.join(app, "Contents", "MacOS")
+    os.makedirs(macos, exist_ok=True)
+    with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.mx.late</string>'
+                '<key>CFBundleExecutable</key><string>MXLate</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>')
+    src = os.path.join(app, "main.swift")
+    with open(src, "w") as f:
+        f.write(LATE_APP)
+    subprocess.run(["swiftc", src, "-o", os.path.join(macos, "MXLate")], check=True)
+    subprocess.run(["open", "-g", "-n", app], check=True)
+    c = Client()
+    c.request("initialize", {"protocolVersion": "2025-06-18"})
+    w = {"app": "MXLate"}
+    try:
+        c.call("start", title="mx late effect check")
+        missed, wrong, gaps, reported = [], [], [], 0
+        for ms in list(range(200, 440, 20)) * 3:
+            text, is_err = c.call("click", role="button", name=f"Wait {ms}", **w)
+            replied = time.time()
+            if is_err:
+                missed.append((ms, text))
+                break
+            time.sleep(0.5)  # past the longest delay
+            at = float(re.search(r'"at ([\d.]+)"', c.call("snapshot", interactive=False, **w)[0]).group(1))
+            seen = "~" in text
+            reported += seen
+            if not seen:
+                gaps.append(round((replied - at) * 1000))
+            if not seen and replied - at > 0.015:
+                missed.append((ms, round(replied - at, 3), text))
+            if seen == ("no visible effect" in text):
+                wrong.append((ms, text))
+        print(f"      {reported} of 36 effects reported; the others changed this many ms before the reply: {gaps}")
+        check("late effect: whatever changed before the reply is in it", not missed, missed)
+        check("late effect: the result line agrees with the diff", not wrong, wrong)
+        c.call("done", summary="late effect check")
+    finally:
+        c.close()
+        subprocess.run(["pkill", "-f", os.path.join(macos, "MXLate")])
+        subprocess.run(["rm", "-rf", "--", app])
+
+
 def ax_checks():
     scratch_dir = os.path.join(ROOT, "tests", "scratch")
     os.makedirs(scratch_dir, exist_ok=True)
@@ -2574,7 +2646,7 @@ ONLY = {"protocol": protocol_checks, "settle": settle_checks, "diff": with_clien
         "audit": audit_checks, "finder": finder_rename_group, "drag": drag_target_group,
         "placement": with_client(pill_place_checks), "donepill": done_pill_group,
         "fix22rules": with_client(fix22_rule_checks), "fix23rules": with_client(press_effect_checks),
-        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks}
+        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group}
 
 
 if __name__ == "__main__":

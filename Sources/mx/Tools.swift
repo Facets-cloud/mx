@@ -117,6 +117,9 @@ final class Tools {
     /// walk of a big window takes 30 ms or more, so the next reader uses this one.
     private var fresh: Walk?
     private var watcher: ChangeWatcher?
+    /// Set when the latest press showed no effect: its result, and the one to give instead
+    /// if the app reports a change before the reply is built (see acting).
+    private var unseen: (result: String, late: String)?
 
     /// What the current call is about to do and where, for the cursor when it can't: set
     /// once the call has a target app. `failure` is a batch step's own error.
@@ -359,7 +362,7 @@ final class Tools {
     /// from the steps it ran.
     func acting(_ ctx: Ctx, titleWait: () -> Bool, _ body: () throws -> String) throws -> String {
         watcher = ChangeWatcher(ctx.app, ctx.appEl)
-        defer { watcher = nil; fresh = nil }
+        defer { watcher = nil; fresh = nil; unseen = nil }
         let w0 = try ctx.walk()
         fresh = w0
         let before = ctx.st.render(w0.nodes)
@@ -379,6 +382,14 @@ final class Tools {
         // Up to 700 ms more for a lagging title, after the hand-back: titles update in the background.
         let wait = titleWait() && fresh.map { isWeb($0.nodes) && $0.tree != w0.tree && $0.title == w0.title } ?? false
         if wait { settled += settle(ctx, since: w0.sig, titleWait: true) }
+        // The effect of a press can land during the settle's last walk or after it. The app's
+        // notification is queued by now, so an app that sent none costs nothing here.
+        if let u = unseen, let w = watcher, w.listen(0) {
+            let old = fresh?.sig
+            _ = w.wait(0.05)
+            fresh = try? ctx.walk()
+            if fresh?.tree != old?.tree || fresh?.title != old?.title { msg = msg.replacingOccurrences(of: u.result, with: u.late) }
+        }
         if !borrowNotes.isEmpty {
             let lines = msg.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             msg = ([lines[0] + " " + borrowNotes.joined(separator: " ")] + lines.dropFirst()).joined(separator: "\n")
@@ -613,6 +624,7 @@ final class Tools {
         }
         let seen = fresh
         fresh = nil
+        unseen = nil
         let count = (args["count"] as? NSNumber)?.intValue ?? 1
         let right = (args["button"] as? String)?.lowercased() == "right"
         let forceMouse = args["force_mouse"] as? Bool ?? false
@@ -653,7 +665,11 @@ final class Tools {
             actions += 1
             if pressChanged(axAction, before, pressProbe(ctx, n, fresh), fallback: fallback) { return what + " (\(action == "press" ? "pressed" : axAction))" }
             let noEffect = "\(displayRole(n)) \(quote(label, 60)): no visible effect"
-            guard fallback else { return noEffect + " (tried \(action == "press" ? "AXPress" : axAction))" }
+            guard fallback else {
+                let result = noEffect + " (tried \(action == "press" ? "AXPress" : axAction))"
+                unseen = (result, what + " (\(action == "press" ? "pressed" : axAction))")
+                return result
+            }
             var tried = ["AXPress"]
             // Return on the element itself, posted in the background. Never on a text input
             // (it could send), and only once the element holds the app's keyboard focus.

@@ -426,16 +426,19 @@ final class ChangeWatcher {
     /// 50 ms, and returns true; false when the app is still sending them after 250 ms.
     func wait(_ seconds: Double) -> Bool {
         guard observer != nil else { usleep(UInt32(seconds * 1e6)); return false }
-        func listen(_ seconds: Double) -> Bool {
-            heard = false
-            let end = now() + seconds
-            while !heard, case let left = end - now(), left > 0 { CFRunLoopRunInMode(.defaultMode, left, true) }
-            return heard
-        }
         guard listen(seconds) else { return false }
         let end = now() + 0.25
         while listen(0.05) { if now() > end { return false } }
         return true
+    }
+
+    /// True as soon as a notification comes, one already queued included; false after `seconds`.
+    func listen(_ seconds: Double) -> Bool {
+        guard observer != nil else { return false }
+        heard = false
+        let end = now() + seconds
+        repeat { CFRunLoopRunInMode(.defaultMode, max(0, end - now()), true) } while !heard && now() < end
+        return heard
     }
 }
 
