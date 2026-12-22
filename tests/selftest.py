@@ -351,39 +351,17 @@ def settle_checks():
 
     t = settled([[0, "a", "x"]], base=["a", "x"])
     check("settle: nothing changes -> done after 100 ms", 0.09 <= t < 0.15, t)
-    t = settled([[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"])
-    check("settle: tree changed, title lags 500 ms -> waits for the title, returns as it changes",
-          0.49 <= t < 0.53, t)
     t = settled([[0, "a", "x"], [0.05, "b", "x"]], base=["a", "x"])
-    check("settle: tree changed, title never does -> 100 ms + 700 ms more", 0.84 <= t < 0.9, t)
+    check("settle: tree changed -> returns ~100 ms after the change, with no wait for the title", 0.14 <= t < 0.2, t)
+    t = settled([[0, "b", "x"]], base=["a", "x"])
+    check("settle: tree changed at once -> ~0.1 s", 0.09 <= t < 0.15, t)
     t = settled([[0, "b", "y"]], base=["a", "x"])
-    check("settle: tree and title both changed -> no title wait", 0.09 <= t < 0.15, t)
+    check("settle: tree and title both changed -> ~0.1 s", 0.09 <= t < 0.15, t)
     t = settled([[i / 20, f"t{i}", "x"] for i in range(100)], base=["a", "x"])
     check("settle: tree never quiet -> 3 s cap", 2.99 <= t < 3.05, t)
 
-    # Title wait opt-in (fix3): fills and keys skip it, clicks keep it.
-    text, _ = c.call("_debug_settle", events=[[0, "a", "x"], [0.05, "b", "x"]], base=["a", "x"], title_wait=False)
-    t = float(text.split()[-1])
-    check("settle: tree changed, title wait off -> returns at ~100 ms after the change", 0.14 <= t < 0.2, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"]], base=["a", "x"], title_wait=False)
-    t = float(text.split()[-1])
-    check("settle: tree changed at once, title wait off -> ~0.1 s", 0.09 <= t < 0.15, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"], title_wait=True)
-    t = float(text.split()[-1])
-    check("settle: tree changed, title wait on, title lags 500 ms -> ~0.5 s", 0.49 <= t < 0.53, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"],
-                     batch=["fill", "fill", "click"])
-    print("      batch fill+fill+click:\n" + "\n".join("        " + l for l in text.splitlines()))
-    rows = [re.match(r"(\w+): settled at ([\d.]+) \(title wait (on|off)\)", l) for l in text.splitlines()]
-    ok = (len(rows) == 3 and all(rows)
-          and [(m.group(1), m.group(3)) for m in rows] == [("fill", "off"), ("fill", "off"), ("click", "on")]
-          and all(0.09 <= float(m.group(2)) < 0.15 for m in rows[:2]) and 0.49 <= float(rows[2].group(2)) < 0.53)
-    check("settle: batch fill+fill+click -> title wait only on the final settle", ok, text)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"]], base=["a", "x"], batch=["fill", "key"])
-    check("settle: batch with no click -> title wait off throughout", text.count("(title wait off)") == 2, text)
-
     def noted(events, notes, **kw):
-        text, _ = c.call("_debug_settle", events=events, notes=notes, base=["a", "x"], **{"title_wait": False, **kw})
+        text, _ = c.call("_debug_settle", events=events, notes=notes, base=["a", "x"], **kw)
         return float(text.split()[-1])
 
     t = noted([[0, "a", "x"], [0.01, "b", "x"]], [0.01])
@@ -396,8 +374,6 @@ def settle_checks():
     check("settle: no notifications, change at 200 ms -> polling finds it", 0.29 <= t < 0.34, t)
     t = noted([[0, "a", "x"]], [], patience=0.35)
     check("settle: a press with no effect returns after its patience", 0.34 <= t < 0.39, t)
-    t = noted([[0, "b", "x"], [0.5, "b", "y"]], [0.01, 0.5], title_wait=True)
-    check("settle: a notified change still waits for a lagging title", 0.5 <= t < 0.6, t)
     c.close()
 
 
@@ -487,6 +463,8 @@ const add = (name, event, ms, words) => {
 };
 add('Slow A', 'click', 350, 'alpha'); add('Slow B', 'click', 600, 'bravo'); add('Slow C', 'click', 800, 'charlie');
 add('Keys only', 'keydown', 0, 'delta'); add('Mouse only', 'pointerdown', 0, 'echo');
+add('Retitle', 'click', 0, 'loading');
+document.body.lastChild.addEventListener('click', () => setTimeout(() => { out.textContent = 'loaded'; document.title = 'Renamed'; }, 400));
 </script>
 \"\"\"#
 final class D: NSObject, NSApplicationDelegate {
@@ -496,6 +474,7 @@ final class D: NSObject, NSApplicationDelegate {
     w.title = "MXWebTest"; v = WKWebView(frame: w.contentLayoutRect); w.contentView = v
     v.loadHTMLString(html, baseURL: nil); w.orderFrontRegardless()
     Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+      if let t = self.v.title, !t.isEmpty, self.w.title != t { self.w.title = t }
       self.v.evaluateJavaScript("JSON.stringify(n)") { r, _ in
         try? (r as? String)?.write(toFile: CommandLine.arguments.last!, atomically: true, encoding: .utf8) } }
   }
@@ -537,7 +516,8 @@ def motion_group():
 
 def web_press_group():
     """One click on a web button that reacts slowly (350 to 800 ms) triggers it once; one that
-    ignores AXPress still gets return, then the mouse.
+    ignores AXPress still gets return, then the mouse. A title and text that change 400 ms after
+    a click's first effect open the next reply, whichever tool it is from, once.
     In a small WKWebView app built here, which counts what each button received."""
     if not gui_idle_gate("web press checks (one borrowed mouse click)"):
         return
@@ -569,6 +549,13 @@ def web_press_group():
         check("web press: a control that ignores AXPress still gets return",
               got["Keys only"][0] == 1 and "pressed return" in got["Keys only"][1], got["Keys only"])
         check("web press: and then the mouse", got["Mouse only"][0] == 1 and "clicked at" in got["Mouse only"][1], got["Mouse only"])
+        text, _ = c.call("click", name="Retitle", scope="window", **w)
+        after, _ = c.call("list_apps")
+        again, _ = c.call("list_apps")
+        check("web press: a late title and text open the next reply, once",
+              '"loading"' in text and "Renamed" not in text and after.startswith("since the last reply:\n")
+              and '"loaded"' in after.split("\n\n")[0] and "title: Renamed" in after.split("\n\n")[0] and "since the last" not in again,
+              (text, after[:300], again[:100]))
         c.call("done", summary="web press check")
     finally:
         c.close()

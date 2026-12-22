@@ -349,16 +349,9 @@ func logSnapshotChoice(sameWindow: Bool, before: Int, after: Int, settled: Doubl
     FileHandle.standardError.write("mx: \(why); elements \(before) -> \(after); \(settle)\n".data(using: .utf8)!)
 }
 
-/// Only clicks change titles (a view switch), so only they wait for a lagging title,
-/// and only in web content (see isWeb).
-/// Fills and keys never do, and paying 700 ms on each of them made typing slow.
+/// Only clicks change titles (a view switch), so only after them does the next call wait for
+/// a lagging title, and only in web content (see isWeb and Tools.lateChanges).
 func titleWaitFor(_ action: String) -> Bool { action == "click" }
-
-/// Title wait per batch step: off between steps, and on for the final settle only
-/// when some step was a click.
-func batchTitleWaits(_ actions: [String]) -> [Bool] {
-    actions.indices.map { $0 == actions.count - 1 && actions.contains(where: titleWaitFor) }
-}
 
 /// A web page's title can change well after its tree does (a view switch in a browser or an
 /// Electron app). A native window sets its title along with its content, so it doesn't wait.
@@ -368,30 +361,21 @@ func isWeb(_ nodes: [Node]) -> Bool { nodes.contains { $0.role == "AXWebArea" } 
 /// `wait` sleeps for the given time, or, when the app says something changed, until it goes
 /// quiet (see ChangeWatcher), and then returns true: a changed sample after that is final.
 /// Apps that say nothing are polled: settled means the tree and the title are both unchanged
-/// for 100 ms, or for `patience` while nothing has changed at all (against `base`). With
-/// `titleWait`, if the tree changed but the title did not, mx keeps watching the title
-/// for up to 700 ms more and returns as soon as it changes. Never longer than 3 s.
-/// Returns the elapsed time.
-func settleLoop(base: (tree: [String], title: String)?, titleWait: Bool, patience: Double = 0.1, clock: () -> Double,
+/// for 100 ms, or for `patience` while nothing has changed at all (against `base`). Never
+/// longer than 3 s. Returns the elapsed time.
+func settleLoop(base: (tree: [String], title: String)?, patience: Double = 0.1, clock: () -> Double,
                 wait: (Double) -> Bool, sample: () -> (tree: [String], title: String)) -> Double {
     let t0 = clock()
     let start = base ?? sample()
     var last = start, lastChange = t0
-    var treeChanged = false, titleChanged = false
+    var changed = false
     while clock() - t0 < 3 {
         let notified = wait(0.025)
         let s = sample()
         let quiet = clock() - lastChange
-        if s.tree != last.tree { treeChanged = true }
-        if s.title != last.title {
-            titleChanged = true
-            // Watching for title lag with a quiet tree: the title just arrived, so we're done.
-            if s.tree == last.tree && treeChanged && quiet >= 0.1 { return clock() - t0 }
-        }
-        let titleDue = titleWait && treeChanged && !titleChanged
-        if notified && s != start && !titleDue { return clock() - t0 }
-        if s != last { last = s; lastChange = clock(); continue }
-        if quiet >= (treeChanged || titleChanged ? 0.1 + (titleDue ? 0.7 : 0) : patience) { return clock() - t0 }
+        if notified && s != start { return clock() - t0 }
+        if s != last { changed = true; last = s; lastChange = clock(); continue }
+        if quiet >= (changed ? 0.1 : patience) { return clock() - t0 }
     }
     return clock() - t0
 }
@@ -449,6 +433,8 @@ func changeReport(_ before: [Line], _ after: [Line], oldTitle: String, newTitle:
 }
 
 // MARK: - Windows
+
+func sameElements(_ a: [AXUIElement], _ b: [AXUIElement]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { CFEqual($0, $1) } }
 
 func windowTitle(_ w: AXUIElement) -> String { copyAttr(w, kAXTitleAttribute) as? String ?? "" }
 

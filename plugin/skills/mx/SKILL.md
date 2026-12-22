@@ -31,9 +31,9 @@ There, permissions go to mx itself, not Claude.
 4. Act by ref (`mx click --app Mail --ref e12`; fill, key and read take
    `--ref` too), or by `--role button --name Save`, which waits up to 3 s
    for the element to appear. Role and name let you plan across screens.
-5. Read each result. Actions wait for the window to settle and print only
-   what changed (`+` added, `-` removed, `~` changed), or a fresh snapshot
-   when the window changed. Don't snapshot after every step.
+5. Read each result. Actions settle and print what changed (`+` added, `-`
+   removed, `~` changed), or a snapshot if the window changed. Don't snapshot
+   after every step. Late web changes open the next reply.
 6. `mx done --summary "<one line>"` when the job is finished.
 
 ## Work in few calls

@@ -124,6 +124,9 @@ final class Tools {
     /// if the app reports a change before the reply is built (see acting).
     private var unseen: (result: String, late: String)?
 
+    /// What the latest reply said about a web page that may still be changing (see lateChanges).
+    private var late: (ctx: Ctx, walk: Walk, lines: [Line], until: Double)?
+
     /// What the current call is about to do and where, for the cursor when it can't: set
     /// once the call has a target app. `failure` is a batch step's own error.
     var attempt: (text: String, frame: CGRect?)?
@@ -134,14 +137,34 @@ final class Tools {
     func call(_ name: String, _ args: [String: Any]) throws -> String {
         attempt = nil
         failure = nil
-        do { return try dispatch(name, args) } catch let e as MXError {
+        let since = name.hasPrefix("_debug_") ? nil : lateChanges()
+        do { return (since.map { $0 + "\n\n" } ?? "") + (try dispatch(name, args)) } catch let e as MXError {
             if !mode.inFront, let a = attempt {
                 let asking = e.rule != nil && e.message.contains("confirm=true")
                 let why = (failure ?? e.message).replacingOccurrences(of: "refused: ", with: "")
                 Overlay.shared.halt(asking: asking, asking && !a.text.isEmpty ? a.text + "?" : String(why.prefix(80)), at: a.frame)
             }
-            throw e
+            throw since.map { MXError(e.message + "\n\n" + $0, rule: e.rule) } ?? e
         }
+    }
+
+    /// A web page's title, and more of its content, can change well after a click's first
+    /// effect. Usually nothing does, so the click replies at once and the next call, whatever
+    /// it is, reports what changed since. One that comes within 700 ms first waits out the rest
+    /// of them for the title, so that change isn't taken for its own effect.
+    private func lateChanges() -> String? {
+        guard let l = late else { return nil }
+        late = nil
+        let ctx = l.ctx, old = l.walk
+        while now() < l.until, ctx.title(old.roots) == old.title { usleep(25_000) }
+        // A `window` query can stop matching once the title has changed.
+        let roots = (try? ctx.roots()) ?? old.roots
+        let nodes = walkAll(roots, single: ctx.scope == .window)
+        let after = ctx.st.render(nodes)
+        let report = nodes.isEmpty ? "the window closed"
+            : !sameElements(old.roots, roots) ? "\(ctx.scope == .window ? "window" : "scope") changed: " + header(ctx, roots, after.count)
+            : changeReport(l.lines, after, oldTitle: old.title, newTitle: ctx.title(roots))
+        return report == "no visible change" ? nil : "since the last reply:\n" + report
     }
 
     private func dispatch(_ name: String, _ args: [String: Any]) throws -> String {
@@ -361,8 +384,8 @@ final class Tools {
 
     /// Runs body, waits for the window to settle, and returns body's message plus a diff
     /// (with a `title:` line if the title changed), or a fresh snapshot when the window
-    /// element itself changed. `titleWait` is asked after body runs, so a batch can decide
-    /// from the steps it ran.
+    /// element itself changed. With `titleWait`, what a web page changes after the reply is
+    /// reported by the next call (see lateChanges).
     func acting(_ ctx: Ctx, titleWait: () -> Bool, _ body: () throws -> String) throws -> String {
         watcher = ChangeWatcher(ctx.app, ctx.appEl)
         defer { watcher = nil; fresh = nil; unseen = nil }
@@ -376,15 +399,12 @@ final class Tools {
         borrow?.mark("act")
         // A click that pressed has settled already. A borrow holds the front only until the
         // window is quiet.
-        var settled = fresh?.settled ?? settle(ctx, since: w0.sig)
+        let settled = fresh?.settled ?? settle(ctx, since: w0.sig)
         borrow?.mark("settle")
         if borrow != nil {
             endBorrow()  // the step has settled: give the front back before walking for the diff
             fresh = try? ctx.walk()
         }
-        // Up to 700 ms more for a lagging title, after the hand-back: titles update in the background.
-        let wait = titleWait() && fresh.map { isWeb($0.nodes) && $0.tree != w0.tree && $0.title == w0.title } ?? false
-        if wait { settled += settle(ctx, since: w0.sig, titleWait: true) }
         // The effect of a press can land during the settle's last walk or after it. The app's
         // notification is queued by now, so an app that sent none costs nothing here.
         if let u = unseen, let w = watcher, w.listen(0) {
@@ -399,7 +419,9 @@ final class Tools {
         }
         guard let w1 = fresh else { return msg + "\nthe window closed" }
         let after = ctx.st.render(w1.nodes)
-        let same = w0.roots.count == w1.roots.count && zip(w0.roots, w1.roots).allSatisfy { CFEqual($0, $1) }
+        let same = sameElements(w0.roots, w1.roots)
+        let wait = titleWait() && isWeb(w1.nodes) && w1.tree != w0.tree && w1.title == w0.title
+        if wait { late = (ctx, w1, after, now() + 0.7) }
         if !same || w1.title != w0.title { audit.to = w1.roots.first.map(windowTitle) }
         logSnapshotChoice(sameWindow: same, before: before.count, after: after.count, settled: settled, titleWait: wait)
         if escaped { msg += lostEntries(entered.map(\.text), before, after).map { "\nescape removed \(quote($0, 60)), which you entered" }.joined() }
@@ -427,10 +449,8 @@ final class Tools {
 
     /// Hidden self-test hook: runs settleLoop on a fake clock. `events` are [time, tree, title]
     /// triples; the state at time t is the last event at or before t. Returns "settled at 0.xxx".
-    /// `title_wait` (default true) sets the title wait, `patience` the wait for a first change,
-    /// and `notes` the times the app sends a notification. With `batch` (a list of actions), runs
-    /// the same events once per step with the batch's per-step title wait and returns one
-    /// "<action>: settled at 0.xxx (title wait on|off)" line per step.
+    /// `patience` sets the wait for a first change, and `notes` the times the app sends a
+    /// notification.
     private func debugSettle(_ args: [String: Any]) -> String {
         let events = ((args["events"] as? [[Any]]) ?? []).map { e in
             ((e[0] as? NSNumber)?.doubleValue ?? 0, e[1] as? String ?? "", e[2] as? String ?? "")
@@ -442,28 +462,19 @@ final class Tools {
         }
         let base = (args["base"] as? [String]).map { (tree: [$0[0]], title: $0[1]) }
         let notes = ((args["notes"] as? [NSNumber]) ?? []).map(\.doubleValue)
-        func run(_ wait: Bool) -> Double {
-            t = 0
-            return settleLoop(base: base, titleWait: wait, patience: (args["patience"] as? NSNumber)?.doubleValue ?? 0.1, clock: { t }, wait: { s in
-                guard var end = notes.first(where: { $0 > t && $0 <= t + s }) else { t += s; return false }
-                while let n = notes.first(where: { $0 > end && $0 <= end + 0.05 }) { end = n }
-                t = end + 0.05
-                return true
-            }, sample: at)
-        }
-        if let actions = args["batch"] as? [String] {
-            return zip(actions, batchTitleWaits(actions)).map { a, wait in
-                String(format: "%@: settled at %.3f (title wait %@)", a, run(wait), wait ? "on" : "off")
-            }.joined(separator: "\n")
-        }
-        return String(format: "settled at %.3f", run(args["title_wait"] as? Bool ?? true))
+        return String(format: "settled at %.3f", settleLoop(base: base, patience: (args["patience"] as? NSNumber)?.doubleValue ?? 0.1, clock: { t }, wait: { s in
+            guard var end = notes.first(where: { $0 > t && $0 <= t + s }) else { t += s; return false }
+            while let n = notes.first(where: { $0 > end && $0 <= end + 0.05 }) { end = n }
+            t = end + 0.05
+            return true
+        }, sample: at))
     }
 
     /// Waits until the window has settled (see settleLoop), at most 3 s, and leaves its last
     /// walk in `fresh` (nil when the window is gone). Returns the elapsed seconds.
     @discardableResult
-    func settle(_ ctx: Ctx, since base: (tree: [String], title: String)? = nil, titleWait: Bool = false, patience: Double = 0.1) -> Double {
-        let t = settleLoop(base: base, titleWait: titleWait, patience: patience, clock: now, wait: { s in
+    func settle(_ ctx: Ctx, since base: (tree: [String], title: String)? = nil, patience: Double = 0.1) -> Double {
+        let t = settleLoop(base: base, patience: patience, clock: now, wait: { s in
             if let w = self.watcher { return w.wait(s) }
             usleep(UInt32(s * 1e6))
             return false
@@ -664,7 +675,7 @@ final class Tools {
             // A menu or modal opened by the action keeps the app busy: the action ran, the reply timed out.
             guard r == .success || r == .cannotComplete else { throw MXError("could not \(action) \(describe(n)) (AX error \(r.rawValue))") }
             // An effect can start late (a timer, a request), so a press with no other path to
-            // try waits longer for one. acting uses this settle, and adds the title wait.
+            // try waits longer for one. acting uses this settle.
             let worked = tookEffect(axAction, ctx, n, before, patience: patience, fallback: fallback)
             actions += 1
             if worked { return what + " (\(action == "press" ? "pressed" : axAction))" }
@@ -1047,8 +1058,8 @@ final class Tools {
         var rule: String?
         let values = Config.load().log.valuesLevel
         var reads: [String] = []  // read steps' values, returned with the result
-        let waits = batchTitleWaits(steps.map { $0["action"] as? String ?? "" })
-        let out = try acting(ctx, titleWait: { waits.last! }) {
+        let clicks = steps.contains { titleWaitFor($0["action"] as? String ?? "") }
+        let out = try acting(ctx, titleWait: { clicks }) {
             for (i, s) in steps.enumerated() {
                 step = "\(i + 1)/\(steps.count)"
                 audit.element = nil

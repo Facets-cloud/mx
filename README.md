@@ -65,7 +65,8 @@ Measured on a real Mac:
 
 - A Slack window snapshot: about 117 ms for 268 elements.
 - A click that changes a native 300-element window: about 270 ms, settle
-  included. In a web page: about 1 s, since a page's title can change late.
+  included. What a web page changes after the reply (a late title, loaded
+  content) comes at the start of the next reply, under `since the last reply:`.
 - A fill: about 200 ms, settle included.
 - A borrowed step (see below): 200 to 400 ms from taking the front to
   handing it back.
