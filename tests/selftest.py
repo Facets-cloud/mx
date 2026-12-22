@@ -456,20 +456,100 @@ let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.
 """
 
 
+def build_app(name, src):
+    """Compiles `src` into tests/scratch/<name>.app and returns (app, binary)."""
+    app = os.path.join(ROOT, "tests", "scratch", f"{name}.app")
+    macos = os.path.join(app, "Contents", "MacOS")
+    os.makedirs(macos, exist_ok=True)
+    with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key>'
+                f'<string>dev.mx.{name.lower()}</string><key>CFBundleExecutable</key><string>{name}</string>'
+                '<key>CFBundlePackageType</key><string>APPL</string></dict></plist>')
+    with open(os.path.join(app, "main.swift"), "w") as f:
+        f.write(src)
+    subprocess.run(["swiftc", os.path.join(app, "main.swift"), "-o", os.path.join(macos, name)], check=True)
+    return app, os.path.join(macos, name)
+
+
+WEB_APP = """
+import AppKit
+import WebKit
+let html = #\"\"\"
+<!doctype html><p id=out>nothing yet</p><script>
+let n = {};
+const add = (name, event, ms, words) => {
+  const b = document.createElement('div'); b.tabIndex = 0; b.setAttribute('role', 'button'); b.textContent = name; b.style.padding = '6px';
+  b.addEventListener(event, e => {
+    if (event == 'keydown' && e.key != 'Enter') return;
+    n[name] = (n[name] || 0) + 1; setTimeout(() => out.textContent = words, ms);
+  });
+  document.body.append(b);
+};
+add('Slow A', 'click', 350, 'alpha'); add('Slow B', 'click', 600, 'bravo'); add('Slow C', 'click', 800, 'charlie');
+add('Keys only', 'keydown', 0, 'delta'); add('Mouse only', 'pointerdown', 0, 'echo');
+</script>
+\"\"\"#
+final class D: NSObject, NSApplicationDelegate {
+  var w: NSWindow!, v: WKWebView!
+  func applicationDidFinishLaunching(_ n: Notification) {
+    w = NSWindow(contentRect: NSRect(x: 140, y: 140, width: 420, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+    w.title = "MXWebTest"; v = WKWebView(frame: w.contentLayoutRect); w.contentView = v
+    v.loadHTMLString(html, baseURL: nil); w.orderFrontRegardless()
+    Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+      self.v.evaluateJavaScript("JSON.stringify(n)") { r, _ in
+        try? (r as? String)?.write(toFile: CommandLine.arguments.last!, atomically: true, encoding: .utf8) } }
+  }
+}
+let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.delegate = d; a.run()
+"""
+
+
+def web_press_group():
+    """One click on a web button that reacts slowly (350 to 800 ms) triggers it once; one that
+    ignores AXPress still gets return, then the mouse.
+    In a small WKWebView app built here, which counts what each button received."""
+    if not gui_idle_gate("web press checks (one borrowed mouse click)"):
+        return
+    app, binary = build_app("MXWebTest", WEB_APP)
+    counts = os.path.join(app, "counts.json")
+    subprocess.run(["open", "-g", "-n", app, "--args", counts], check=True)
+    c = Client()
+    c.request("initialize", {"protocolVersion": "2025-06-18"})
+    try:
+        c.call("start", title="mx web press check")
+        w = {"app": "MXWebTest", "role": "button"}
+        deadline = time.time() + 10
+        while "Slow A" not in c.call("snapshot", app="MXWebTest")[0] and time.time() < deadline:
+            time.sleep(0.2)
+        # Return needs a key window, and a window that never was key takes a first click only to
+        # become it. AXPress alone doesn't do that, so click once with the mouse.
+        c.call("click", name="Keys only", force_mouse=True, **w)
+        got = {}
+        for name in ["Slow A", "Slow B", "Slow C", "Keys only", "Mouse only"]:
+            t0 = time.time()
+            text, is_err = c.call("click", name=name, **w)
+            ms = (time.time() - t0) * 1000
+            time.sleep(1)  # past the longest delay, and the app's next write
+            with open(counts) as f:
+                got[name] = (json.load(f).get(name, 0), text.splitlines()[0])
+            print(f"      {name}: received {got[name][0]}, {ms:.0f} ms, {got[name][1]}")
+        for name in ["Slow A", "Slow B", "Slow C"]:
+            check(f"web press: {name} triggers once and is reported", got[name][0] == 1 and got[name][1].endswith("(pressed)"), got[name])
+        check("web press: a control that ignores AXPress still gets return",
+              got["Keys only"][0] == 1 and "pressed return" in got["Keys only"][1], got["Keys only"])
+        check("web press: and then the mouse", got["Mouse only"][0] == 1 and "clicked at" in got["Mouse only"][1], got["Mouse only"])
+        c.call("done", summary="web press check")
+    finally:
+        c.close()
+        subprocess.run(["pkill", "-f", binary])
+        subprocess.run(["rm", "-rf", "--", app])
+
+
 def late_effect_group():
     """A press whose effect lands around the end of mx's patience (200 to 420 ms) in a small app
     built here: whatever changed 15 ms or more before the reply is in it, and never next to
     "no visible effect"."""
-    app = os.path.join(ROOT, "tests", "scratch", "MXLate.app")
-    macos = os.path.join(app, "Contents", "MacOS")
-    os.makedirs(macos, exist_ok=True)
-    with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
-        f.write('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.mx.late</string>'
-                '<key>CFBundleExecutable</key><string>MXLate</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>')
-    src = os.path.join(app, "main.swift")
-    with open(src, "w") as f:
-        f.write(LATE_APP)
-    subprocess.run(["swiftc", src, "-o", os.path.join(macos, "MXLate")], check=True)
+    app, binary = build_app("MXLate", LATE_APP)
     subprocess.run(["open", "-g", "-n", app], check=True)
     c = Client()
     c.request("initialize", {"protocolVersion": "2025-06-18"})
@@ -499,7 +579,7 @@ def late_effect_group():
         c.call("done", summary="late effect check")
     finally:
         c.close()
-        subprocess.run(["pkill", "-f", os.path.join(macos, "MXLate")])
+        subprocess.run(["pkill", "-f", binary])
         subprocess.run(["rm", "-rf", "--", app])
 
 
@@ -2646,7 +2726,7 @@ ONLY = {"protocol": protocol_checks, "settle": settle_checks, "diff": with_clien
         "audit": audit_checks, "finder": finder_rename_group, "drag": drag_target_group,
         "placement": with_client(pill_place_checks), "donepill": done_pill_group,
         "fix22rules": with_client(fix22_rule_checks), "fix23rules": with_client(press_effect_checks),
-        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group}
+        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group, "web": web_press_group}
 
 
 if __name__ == "__main__":

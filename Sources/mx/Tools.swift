@@ -6,6 +6,9 @@ import ApplicationServices
 
 /// How long a press that has changed nothing yet is watched for a late effect.
 private let pressPatience = 0.3
+/// The same in web content, before the press is tried another way. A page that reacts slowly
+/// looks just like one that ignored the press, and trying again too soon triggers it twice.
+private let webPatience = 1.0
 
 /// Rows and cells may get a mouse click after a press that changed nothing.
 private let rowRoles: Set<String> = ["AXRow", "AXCell", "AXOutlineRow"]
@@ -654,6 +657,7 @@ final class Tools {
             // AXPress alone: their effect can be off screen (copy), and a retry would repeat it.
             let fallback = action == "press" && !["AXMenuItem", "AXMenuBarItem"].contains(n.role)
                 && (rowRoles.contains(n.role) || n.subrole == "AXMenuExtra" || inWebContent(n.el))
+            let patience = !fallback ? pressPatience : inWebContent(n.el) ? webPatience : 0.1
             var before = pressProbe(ctx, n, seen)
             AXUIElementSetMessagingTimeout(n.el, 1.0)
             let r = AXUIElementPerformAction(n.el, axAction as CFString)
@@ -661,9 +665,9 @@ final class Tools {
             guard r == .success || r == .cannotComplete else { throw MXError("could not \(action) \(describe(n)) (AX error \(r.rawValue))") }
             // An effect can start late (a timer, a request), so a press with no other path to
             // try waits longer for one. acting uses this settle, and adds the title wait.
-            settle(ctx, since: before.sig, patience: fallback ? 0.1 : pressPatience)
+            let worked = tookEffect(axAction, ctx, n, before, patience: patience, fallback: fallback)
             actions += 1
-            if pressChanged(axAction, before, pressProbe(ctx, n, fresh), fallback: fallback) { return what + " (\(action == "press" ? "pressed" : axAction))" }
+            if worked { return what + " (\(action == "press" ? "pressed" : axAction))" }
             let noEffect = "\(displayRole(n)) \(quote(label, 60)): no visible effect"
             guard fallback else {
                 let result = noEffect + " (tried \(action == "press" ? "AXPress" : axAction))"
@@ -677,8 +681,7 @@ final class Tools {
                let f = (try? focusForKeys(ctx, w, n)) ?? nil, CFEqual(f, n.el) {
                 before = pressProbe(ctx, n)
                 post(try parseKey("return"), to: ctx.app.processIdentifier)
-                settle(ctx, since: before.sig)
-                if pressChanged("return", before, pressProbe(ctx, n, fresh), fallback: true) {
+                if tookEffect("return", ctx, n, before, patience: patience, fallback: true) {
                     return what + " (AXPress changed nothing; focused it and pressed return)"
                 }
                 tried.append("return")
@@ -686,9 +689,8 @@ final class Tools {
             // Last, the real mouse, which borrows the front in background mode.
             before = pressProbe(ctx, n)
             let p = try mouseClick(ctx, n, label)
-            settle(ctx, since: before.sig, patience: pressPatience)
             let at = "clicked at \(Int(p.x)),\(Int(p.y))"
-            if pressChanged("mouse", before, pressProbe(ctx, n, fresh), fallback: true) {
+            if tookEffect("mouse", ctx, n, before, patience: pressPatience, fallback: true) {
                 return what + " (\(tried.joined(separator: " and ")) changed nothing; \(at))"
             }
             return noEffect + " (tried \(tried.joined(separator: ", ")), mouse: \(at))"
@@ -709,6 +711,20 @@ final class Tools {
         guard let w = try? walk ?? ctx.walk() else { return (([], ""), PressProbe(lines: [], title: "", target: target)) }
         let shown = w.nodes.filter { isShown($0, interactive: ctx.st.interactive) }
         return (w.sig, PressProbe(lines: shown.map { (ElKey(el: $0.el), describe($0)) }, title: w.title, target: target))
+    }
+
+    /// Settles after a press and says whether it did something. A change that doesn't count
+    /// (a badge, a clock) doesn't end the wait: the effect can still come within `patience`.
+    private func tookEffect(_ path: String, _ ctx: Ctx, _ n: Node, _ before: (sig: (tree: [String], title: String), probe: PressProbe<ElKey>),
+                            patience: Double, fallback: Bool) -> Bool {
+        let end = now() + patience
+        var last = before
+        repeat {
+            settle(ctx, since: last.sig, patience: end - now())
+            last = pressProbe(ctx, n, fresh)
+            if pressChanged(path, before, last, fallback: fallback) { return true }
+        } while now() < end
+        return false
     }
 
     /// True when the press visibly did something (see pressEffect). Logs one stderr line per
