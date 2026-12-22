@@ -4,6 +4,9 @@
 import AppKit
 import ApplicationServices
 
+/// How long a press that has changed nothing yet is watched for a late effect.
+private let pressPatience = 0.3
+
 /// Rows and cells may get a mouse click after a press that changed nothing.
 private let rowRoles: Set<String> = ["AXRow", "AXCell", "AXOutlineRow"]
 
@@ -52,9 +55,23 @@ struct Ctx {
     var regular: Bool { app.activationPolicy == .regular }
     func window() throws -> AXUIElement { try resolveWindow(appEl, windowQuery) }
     func roots() throws -> [AXUIElement] { try scopeRoots(scope, appEl: appEl, windowQuery: windowQuery) }
-    func nodes() throws -> [Node] { walkAll(try roots(), single: scope == .window) }
+    func walk() throws -> Walk {
+        let r = try roots(), nodes = walkAll(r, single: scope == .window)
+        return Walk(roots: r, nodes: nodes, title: title(r), tree: signature(nodes, interactive: st.interactive))
+    }
     /// The title the settle and diff watch: the window's in window scope, else none.
     func title(_ roots: [AXUIElement]) -> String { scope == .window ? roots.first.map(windowTitle) ?? "" : "" }
+}
+
+/// One walk of a call's scope.
+struct Walk {
+    let roots: [AXUIElement]
+    let nodes: [Node]
+    let title: String
+    let tree: [String]
+    /// How long the settle that ended with this walk took; nil for any other walk.
+    var settled: Double?
+    var sig: (tree: [String], title: String) { (tree, title) }
 }
 
 /// A window the border tracks, and the app whose focus it follows (see Overlay.track).
@@ -95,6 +112,11 @@ final class Tools {
     private var entered: [(el: AXUIElement, text: String)] = []
     /// Set when the current call pressed Escape, so acting can say what it threw away.
     private var escaped = false
+
+    /// The latest walk of the current call, while nothing has been done to the app since: a
+    /// walk of a big window takes 30 ms or more, so the next reader uses this one.
+    private var fresh: Walk?
+    private var watcher: ChangeWatcher?
 
     // MARK: dispatch
 
@@ -317,41 +339,41 @@ final class Tools {
     /// element itself changed. `titleWait` is asked after body runs, so a batch can decide
     /// from the steps it ran.
     func acting(_ ctx: Ctx, titleWait: () -> Bool, _ body: () throws -> String) throws -> String {
-        let w0 = try ctx.roots()
-        let title0 = ctx.title(w0)
-        let nodes0 = walkAll(w0, single: ctx.scope == .window)
-        let before = ctx.st.render(nodes0)
+        watcher = ChangeWatcher(ctx.app, ctx.appEl)
+        defer { watcher = nil; fresh = nil }
+        let w0 = try ctx.walk()
+        fresh = w0
+        let before = ctx.st.render(w0.nodes)
         borrowNotes = []
         escaped = false
         defer { endBorrow() }  // hand the front back even if the step fails
         var msg = try body()
         borrow?.mark("act")
-        let wait = titleWait()
-        let base = (tree: signature(nodes0, interactive: ctx.st.interactive), title: title0)
-        // A borrow holds the front only until the window is quiet. The title wait (up to
-        // 700 ms more for a lagging title) runs after the hand-back: titles update in the background.
-        let borrowed = borrow != nil
-        var settled = settle(ctx, since: base, titleWait: wait && !borrowed)
+        // A click that pressed has settled already. A borrow holds the front only until the
+        // window is quiet.
+        var settled = fresh?.settled ?? settle(ctx, since: w0.sig)
         borrow?.mark("settle")
-        endBorrow()  // the step has settled: give the front back before walking for the diff
-        if borrowed && wait {
-            let s = sig(ctx)
-            if s.tree != base.tree && s.title == base.title { settled += settle(ctx, since: base, titleWait: true) }
+        if borrow != nil {
+            endBorrow()  // the step has settled: give the front back before walking for the diff
+            fresh = try? ctx.walk()
         }
+        // Up to 700 ms more for a lagging title, after the hand-back: titles update in the background.
+        let wait = titleWait() && fresh.map { isWeb($0.nodes) && $0.tree != w0.tree && $0.title == w0.title } ?? false
+        if wait { settled += settle(ctx, since: w0.sig, titleWait: true) }
         if !borrowNotes.isEmpty {
             let lines = msg.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             msg = ([lines[0] + " " + borrowNotes.joined(separator: " ")] + lines.dropFirst()).joined(separator: "\n")
         }
-        guard let w1 = try? ctx.roots() else { return msg + "\nthe window closed" }
-        let after = ctx.st.render(walkAll(w1, single: ctx.scope == .window))
-        let same = w0.count == w1.count && zip(w0, w1).allSatisfy { CFEqual($0, $1) }
-        if !same || ctx.title(w1) != title0 { audit.to = w1.first.map(windowTitle) }
+        guard let w1 = fresh else { return msg + "\nthe window closed" }
+        let after = ctx.st.render(w1.nodes)
+        let same = w0.roots.count == w1.roots.count && zip(w0.roots, w1.roots).allSatisfy { CFEqual($0, $1) }
+        if !same || w1.title != w0.title { audit.to = w1.roots.first.map(windowTitle) }
         logSnapshotChoice(sameWindow: same, before: before.count, after: after.count, settled: settled, titleWait: wait)
         if escaped { msg += lostEntries(entered.map(\.text), before, after).map { "\nescape removed \(quote($0, 60)), which you entered" }.joined() }
         if wantsFullSnapshot(sameWindow: same) {
-            return msg + "\n\(ctx.scope == .window ? "window" : "scope") changed: " + header(ctx, w1, after.count) + "\n" + format(after)
+            return msg + "\n\(ctx.scope == .window ? "window" : "scope") changed: " + header(ctx, w1.roots, after.count) + "\n" + format(after)
         }
-        return msg + "\n" + changeReport(before, after, oldTitle: title0, newTitle: ctx.title(w1))
+        return msg + "\n" + changeReport(before, after, oldTitle: w0.title, newTitle: w1.title)
     }
 
     /// Hidden self-test hook: runs the diff rules on given lines without touching any app.
@@ -372,7 +394,8 @@ final class Tools {
 
     /// Hidden self-test hook: runs settleLoop on a fake clock. `events` are [time, tree, title]
     /// triples; the state at time t is the last event at or before t. Returns "settled at 0.xxx".
-    /// `title_wait` (default true) sets the title wait. With `batch` (a list of actions), runs
+    /// `title_wait` (default true) sets the title wait, `patience` the wait for a first change,
+    /// and `notes` the times the app sends a notification. With `batch` (a list of actions), runs
     /// the same events once per step with the batch's per-step title wait and returns one
     /// "<action>: settled at 0.xxx (title wait on|off)" line per step.
     private func debugSettle(_ args: [String: Any]) -> String {
@@ -385,9 +408,15 @@ final class Tools {
             return ([e.1], e.2)
         }
         let base = (args["base"] as? [String]).map { (tree: [$0[0]], title: $0[1]) }
+        let notes = ((args["notes"] as? [NSNumber]) ?? []).map(\.doubleValue)
         func run(_ wait: Bool) -> Double {
             t = 0
-            return settleLoop(base: base, titleWait: wait, clock: { t }, sleep: { t += $0 }, sample: at)
+            return settleLoop(base: base, titleWait: wait, patience: (args["patience"] as? NSNumber)?.doubleValue ?? 0.1, clock: { t }, wait: { s in
+                guard var end = notes.first(where: { $0 > t && $0 <= t + s }) else { t += s; return false }
+                while let n = notes.first(where: { $0 > end && $0 <= end + 0.05 }) { end = n }
+                t = end + 0.05
+                return true
+            }, sample: at)
         }
         if let actions = args["batch"] as? [String] {
             return zip(actions, batchTitleWaits(actions)).map { a, wait in
@@ -397,17 +426,20 @@ final class Tools {
         return String(format: "settled at %.3f", run(args["title_wait"] as? Bool ?? true))
     }
 
-    /// Waits until the window's tree and title are unchanged for 100 ms, plus, with titleWait,
-    /// up to 700 ms for a lagging title after a tree change (see settleLoop). At most 3 s.
-    /// Returns the elapsed seconds.
+    /// Waits until the window has settled (see settleLoop), at most 3 s, and leaves its last
+    /// walk in `fresh` (nil when the window is gone). Returns the elapsed seconds.
     @discardableResult
-    func settle(_ ctx: Ctx, since base: (tree: [String], title: String)? = nil, titleWait: Bool) -> Double {
-        settleLoop(base: base, titleWait: titleWait, clock: now, sleep: { usleep(UInt32($0 * 1e6)) }, sample: { sig(ctx) })
-    }
-
-    func sig(_ ctx: Ctx) -> (tree: [String], title: String) {
-        guard let w = try? ctx.roots() else { return ([], "") }
-        return (signature(walkAll(w, single: ctx.scope == .window), interactive: ctx.st.interactive), ctx.title(w))
+    func settle(_ ctx: Ctx, since base: (tree: [String], title: String)? = nil, titleWait: Bool = false, patience: Double = 0.1) -> Double {
+        let t = settleLoop(base: base, titleWait: titleWait, patience: patience, clock: now, wait: { s in
+            if let w = self.watcher { return w.wait(s) }
+            usleep(UInt32(s * 1e6))
+            return false
+        }, sample: {
+            self.fresh = try? ctx.walk()
+            return self.fresh?.sig ?? ([], "")
+        })
+        fresh?.settled = t
+        return t
     }
 
     // MARK: targets
@@ -433,7 +465,9 @@ final class Tools {
         var mayOpenPanel = ctx.scope == .system && !["menubaritem", "menuitem", "axmenubaritem", "axmenuitem"].contains(role.lowercased())
         let deadline = now() + 3
         repeat {
-            let all = try ctx.nodes()
+            let w = try fresh ?? ctx.walk()
+            fresh = w
+            let all = w.nodes
             let sheets = sheetDepths(all)
             let hits = all.indices.filter { all[$0].depth > 0 && roleMatches(all[$0], role) }
             let exact = hits.filter { all[$0].name.lowercased() == name }
@@ -443,8 +477,10 @@ final class Tools {
             if let i = pool.max(by: { sheets[$0] < sheets[$1] }) { return all[i] }
             if mayOpenPanel {
                 mayOpenPanel = false
+                fresh = nil
                 if try openControlCenter() { borrowNotes.append("(mx opened Control Center first)"); continue }
             }
+            fresh = nil
             usleep(100_000)
         } while now() < deadline
         throw MXError("no \(role) \(quote(name, 60)) appeared in \(ctx.name) within 3s")
@@ -522,6 +558,7 @@ final class Tools {
     }
 
     private func perform(_ action: String, _ ctx: Ctx, _ args: [String: Any]) throws -> String {
+        defer { if action != "click" && action != "read" { fresh = nil } }  // click keeps its own
         switch action {
         case "click":
             return try click(ctx, try target(ctx, args), args)
@@ -562,6 +599,8 @@ final class Tools {
         guard let axAction = clickActions[action] else {
             throw MXError("action is press, showmenu, increment, decrement, confirm, cancel, pick or raise, not \(quote(action, 20))")
         }
+        let seen = fresh
+        fresh = nil
         let count = (args["count"] as? NSNumber)?.intValue ?? 1
         let right = (args["button"] as? String)?.lowercased() == "right"
         let forceMouse = args["force_mouse"] as? Bool ?? false
@@ -589,16 +628,16 @@ final class Tools {
             // AXPress alone: their effect can be off screen (copy), and a retry would repeat it.
             let fallback = action == "press" && !["AXMenuItem", "AXMenuBarItem"].contains(n.role)
                 && (rowRoles.contains(n.role) || n.subrole == "AXMenuExtra" || inWebContent(n.el))
-            var before = pressProbe(ctx, n)
+            var before = pressProbe(ctx, n, seen)
             AXUIElementSetMessagingTimeout(n.el, 1.0)
             let r = AXUIElementPerformAction(n.el, axAction as CFString)
             // A menu or modal opened by the action keeps the app busy: the action ran, the reply timed out.
             guard r == .success || r == .cannotComplete else { throw MXError("could not \(action) \(describe(n)) (AX error \(r.rawValue))") }
-            // Only decides whether the press did anything; the title wait for a click
-            // happens once, in the settle that follows the action (acting).
-            settle(ctx, since: before.sig, titleWait: false)
+            // An effect can start late (a timer, a request), so a press with no other path to
+            // try waits longer for one. acting uses this settle, and adds the title wait.
+            settle(ctx, since: before.sig, patience: fallback ? 0.1 : pressPatience)
             actions += 1
-            if pressChanged(axAction, before, pressProbe(ctx, n), fallback: fallback) { return what + " (\(action == "press" ? "pressed" : axAction))" }
+            if pressChanged(axAction, before, pressProbe(ctx, n, fresh), fallback: fallback) { return what + " (\(action == "press" ? "pressed" : axAction))" }
             let noEffect = "\(displayRole(n)) \(quote(label, 60)): no visible effect"
             guard fallback else { return noEffect + " (tried \(action == "press" ? "AXPress" : axAction))" }
             var tried = ["AXPress"]
@@ -608,8 +647,8 @@ final class Tools {
                let f = (try? focusForKeys(ctx, w, n)) ?? nil, CFEqual(f, n.el) {
                 before = pressProbe(ctx, n)
                 post(try parseKey("return"), to: ctx.app.processIdentifier)
-                settle(ctx, since: before.sig, titleWait: false)
-                if pressChanged("return", before, pressProbe(ctx, n), fallback: true) {
+                settle(ctx, since: before.sig)
+                if pressChanged("return", before, pressProbe(ctx, n, fresh), fallback: true) {
                     return what + " (AXPress changed nothing; focused it and pressed return)"
                 }
                 tried.append("return")
@@ -617,9 +656,9 @@ final class Tools {
             // Last, the real mouse, which borrows the front in background mode.
             before = pressProbe(ctx, n)
             let p = try mouseClick(ctx, n, label)
-            settle(ctx, since: before.sig, titleWait: false)
+            settle(ctx, since: before.sig, patience: pressPatience)
             let at = "clicked at \(Int(p.x)),\(Int(p.y))"
-            if pressChanged("mouse", before, pressProbe(ctx, n), fallback: true) {
+            if pressChanged("mouse", before, pressProbe(ctx, n, fresh), fallback: true) {
                 return what + " (\(tried.joined(separator: " and ")) changed nothing; \(at))"
             }
             return noEffect + " (tried \(tried.joined(separator: ", ")), mouse: \(at))"
@@ -633,15 +672,13 @@ final class Tools {
 
     /// What a press can change: the window's tree and title, and the target's own state
     /// (gone, selected, value, focused, expanded), which the snapshot lines don't all show.
-    /// `sig` feeds the settle.
-    private func pressProbe(_ ctx: Ctx, _ n: Node) -> (sig: (tree: [String], title: String), probe: PressProbe<ElKey>) {
+    /// `sig` feeds the settle. `walk` is a walk that still holds; without one it walks now.
+    private func pressProbe(_ ctx: Ctx, _ n: Node, _ walk: Walk? = nil) -> (sig: (tree: [String], title: String), probe: PressProbe<ElKey>) {
         let target = [kAXRoleAttribute, kAXSelectedAttribute, kAXValueAttribute, kAXFocusedAttribute, kAXExpandedAttribute]
             .map { copyAttr(n.el, $0).map { "\($0)" } ?? "-" }
-        guard let w = try? ctx.roots() else { return (([], ""), PressProbe(lines: [], title: "", target: target)) }
-        let nodes = walkAll(w, single: ctx.scope == .window), title = ctx.title(w)
-        let shown = nodes.filter { isShown($0, interactive: ctx.st.interactive) }
-        return ((signature(nodes, interactive: ctx.st.interactive), title),
-                PressProbe(lines: shown.map { (ElKey(el: $0.el), describe($0)) }, title: title, target: target))
+        guard let w = try? walk ?? ctx.walk() else { return (([], ""), PressProbe(lines: [], title: "", target: target)) }
+        let shown = w.nodes.filter { isShown($0, interactive: ctx.st.interactive) }
+        return (w.sig, PressProbe(lines: shown.map { (ElKey(el: $0.el), describe($0)) }, title: w.title, target: target))
     }
 
     /// True when the press visibly did something (see pressEffect). Logs one stderr line per
@@ -973,7 +1010,7 @@ final class Tools {
                     let r = try perform(s["action"] as? String ?? "", ctx, s)
                     if s["action"] as? String == "read" { reads.append(r) }
                     if i < steps.count - 1 {
-                        settle(ctx, titleWait: waits[i])
+                        if fresh?.settled == nil { settle(ctx) }  // a press has settled already
                         if mode == .watch { usleep(400_000) }  // let a person follow along
                     }
                 } catch let e as MXError {

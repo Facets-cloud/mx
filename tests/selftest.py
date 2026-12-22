@@ -381,6 +381,23 @@ def settle_checks():
     check("settle: batch fill+fill+click -> title wait only on the final settle", ok, text)
     text, _ = c.call("_debug_settle", events=[[0, "b", "x"]], base=["a", "x"], batch=["fill", "key"])
     check("settle: batch with no click -> title wait off throughout", text.count("(title wait off)") == 2, text)
+
+    def noted(events, notes, **kw):
+        text, _ = c.call("_debug_settle", events=events, notes=notes, base=["a", "x"], **{"title_wait": False, **kw})
+        return float(text.split()[-1])
+
+    t = noted([[0, "a", "x"], [0.01, "b", "x"]], [0.01])
+    check("settle: the app reports the change -> done 50 ms after it", 0.05 <= t < 0.07, t)
+    t = noted([[0, "a", "x"], [0.01, "b", "x"], [0.05, "c", "x"]], [0.01, 0.05])
+    check("settle: a second notification 40 ms later -> 50 ms after that one", 0.09 <= t < 0.11, t)
+    t = noted([[0, "a", "x"], [0.2, "b", "x"]], [0.01, 0.2], patience=0.35)
+    check("settle: a notification with no visible change doesn't end the wait for a late one", 0.24 <= t < 0.27, t)
+    t = noted([[0, "a", "x"], [0.2, "b", "x"]], [], patience=0.35)
+    check("settle: no notifications, change at 200 ms -> polling finds it", 0.29 <= t < 0.34, t)
+    t = noted([[0, "a", "x"]], [], patience=0.35)
+    check("settle: a press with no effect returns after its patience", 0.34 <= t < 0.39, t)
+    t = noted([[0, "b", "x"], [0.5, "b", "y"]], [0.01, 0.5], title_wait=True)
+    check("settle: a notified change still waits for a lagging title", 0.5 <= t < 0.6, t)
     c.close()
 
 

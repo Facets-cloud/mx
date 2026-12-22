@@ -55,14 +55,16 @@ e19 slider "display brightness" = "68%"
 
 It acts by ref (`click e12`), or by role and name (`button "Send"`), which
 waits up to 3 s for the element to appear, so a `batch` can plan screens it
-hasn't seen yet. After each action mx waits for the window to settle (no
-change for 100 ms) and returns only what changed: `+` added, `-` removed,
-`~` changed. Refs stay the same while an element stays on screen, so the
+hasn't seen yet. After each action mx waits for the window to settle and
+returns only what changed: `+` added, `-` removed, `~` changed. It listens
+for the app's own change notifications (settled: quiet for 50 ms), and polls
+apps that send none (settled: no change for 100 ms). Refs stay the same while an element stays on screen, so the
 agent rarely needs a second snapshot.
 
 Measured on a real Mac:
 
 - A Slack window snapshot: about 117 ms for 268 elements.
+- A click that changes a 300-element window: about 270 ms, settle included.
 - A fill: about 200 ms, settle included.
 - A borrowed step (see below): 200 to 400 ms from taking the front to
   handing it back.
