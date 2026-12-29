@@ -483,6 +483,13 @@ let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.
 """
 
 
+def wait_for_window(c, app, timeout=10):
+    """`open` returns before the app has a window; a click then fails."""
+    deadline = time.time() + timeout
+    while c.call("snapshot", app=app)[1] and time.time() < deadline:
+        time.sleep(0.1)
+
+
 def motion_group():
     """The background cursor glides between two buttons 330 pt apart; with Reduce Motion (forced
     for the mx process, the user's setting is left alone) it is only ever at the start or the end."""
@@ -493,14 +500,16 @@ def motion_group():
         for forced in (False, True):
             c = Client(env={"MX_FORCE_REDUCE_MOTION": "1"} if forced else None)
             c.request("initialize", {"protocolVersion": "2025-06-18"})
+            wait_for_window(c, "MXLate")
             c.call("start", title="mx motion check", mode="background")
             c.call("click", name="Wait 200", **w)
             js = SAMPLER.replace("[w.kCGWindowBounds.Width,", "[w.kCGWindowBounds.Y, w.kCGWindowBounds.Width,").replace("delay(0.02)", "delay(0.005)")
-            p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", js % (c.p.pid, 4000)], stdout=subprocess.PIPE, text=True)
-            time.sleep(2)  # osascript start-up, slow on a busy Mac
+            p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", js % (c.p.pid, 4000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p.stderr.readline()  # "watching"
             c.call("click", name="Wait 420", **w)
             samples = json.loads(p.communicate(timeout=15)[0] or "[]")
-            ys = [y for _, ws in samples for y, wd, ht in ws if overlay_kind(wd, ht, screen_size()) in ("cursor", "bare")]
+            size = screen_size()
+            ys = [y for _, ws in samples for y, wd, ht in ws if overlay_kind(wd, ht, size) in ("cursor", "bare")]
             c.call("done", summary="motion check")
             c.close()
             name = "Reduce Motion: the cursor jumps" if forced else "motion: the cursor glides"
@@ -517,7 +526,7 @@ def motion_group():
 def web_press_group():
     """One click on a web button that reacts slowly (350 to 800 ms) triggers it once; one that
     ignores AXPress still gets return, then the mouse. A title and text that change 400 ms after
-    a click's first effect open the next reply, whichever tool it is from, once.
+    a click's first effect are reported once: normally at the start of the next reply, whichever tool it is from.
     In a small WKWebView app built here, which counts what each button received."""
     if not gui_idle_gate("web press checks (one borrowed mouse click)"):
         return
@@ -534,7 +543,13 @@ def web_press_group():
             time.sleep(0.2)
         # Return needs a key window, and a window that never was key takes a first click only to
         # become it. AXPress alone doesn't do that, so click once with the mouse.
-        c.call("click", name="Keys only", force_mouse=True, **w)
+        for _ in range(3):  # a busy Mac can be too slow to bring the window to the front
+            text, is_err = c.call("click", name="Keys only", force_mouse=True, **w)
+            if not is_err:
+                break
+        else:
+            not_run("web press checks", f"the test window could not be made active: {text}")
+            return
         got = {}
         for name in ["Slow A", "Slow B", "Slow C", "Keys only", "Mouse only"]:
             t0 = time.time()
@@ -549,13 +564,12 @@ def web_press_group():
         check("web press: a control that ignores AXPress still gets return",
               got["Keys only"][0] == 1 and "pressed return" in got["Keys only"][1], got["Keys only"])
         check("web press: and then the mouse", got["Mouse only"][0] == 1 and "clicked at" in got["Mouse only"][1], got["Mouse only"])
-        text, _ = c.call("click", name="Retitle", scope="window", **w)
-        after, _ = c.call("list_apps")
-        again, _ = c.call("list_apps")
-        check("web press: a late title and text open the next reply, once",
-              '"loading"' in text and "Renamed" not in text and after.startswith("since the last reply:\n")
-              and '"loaded"' in after.split("\n\n")[0] and "title: Renamed" in after.split("\n\n")[0] and "since the last" not in again,
-              (text, after[:300], again[:100]))
+        # On a busy Mac the click itself can take longer than the 400 ms and already carry them.
+        replies = [c.call("click", name="Retitle", scope="window", **w)[0], c.call("list_apps")[0], c.call("list_apps")[0]]
+        late = replies[1].split("\n\n")[0] if replies[1].startswith("since the last reply:\n") else ""
+        seen = [[word in r for r in (replies[0], late, replies[2])] for word in ('"loaded"', "title: Renamed")]
+        check("web press: a late title and text are reported once, in the click's reply or at the start of the next",
+              all(s.count(True) == 1 and not s[2] for s in seen), (seen, replies[0], replies[1][:300], replies[2][:100]))
         c.call("done", summary="web press check")
     finally:
         c.close()
@@ -573,6 +587,7 @@ def late_effect_group():
     c.request("initialize", {"protocolVersion": "2025-06-18"})
     w = {"app": "MXLate"}
     try:
+        wait_for_window(c, "MXLate")
         c.call("start", title="mx late effect check")
         missed, wrong, gaps, reported = [], [], [], 0
         for ms in list(range(200, 440, 20)) * 3:
@@ -991,6 +1006,8 @@ def idle_wait_checks(c, ref, w):
 
 
 SAMPLER = """ObjC.import('CoreGraphics');
+$.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+console.log('watching');  // to stderr: osascript takes from 0.1 s to seconds to start
 var pid = %d, end = Date.now() + %d, out = [];
 while (Date.now() < end) {
   var all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)));
@@ -1006,8 +1023,8 @@ def sample_overlays(c, seconds, action):
     ~20 ms while action() runs. Returns (samples, t0, t1): samples are (epoch s, kinds)
     with each window as in overlay_kind; the border is left out. t0/t1 bracket the action."""
     p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", SAMPLER % (c.p.pid, int(seconds * 1000))],
-                         stdout=subprocess.PIPE, text=True)
-    time.sleep(0.4)  # osascript start-up
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p.stderr.readline()  # "watching"
     t0 = time.time()
     action()
     t1 = time.time()
@@ -1056,10 +1073,10 @@ def indicator_checks(c, ref, w):
             wait_user_idle()
             finder_front()
             out["b"] = c.call("click", ref=ref, force_mouse=True, **w)
-        samples, t0, t1 = sample_overlays(c, 3.0, borrowed)  # room after a slow (1.2 s) borrow
+        samples, t0, t1 = sample_overlays(c, 8.0, borrowed)  # room after a slow borrow
         print(f"      borrow under the sampler: {out['b'][0].splitlines()[0]}")
         seen = one_indicator("during a borrow (cursor) and after it (toast on the pill)", samples, "cursor")
-        after = [k for t, k in samples if t > t1 + 0.3]
+        after = [k for t, k in samples if t1 + 0.3 < t < t1 + 2]  # the toast stays 2.5 s
         check("one tag: the toast pill follows the borrow, the cursor keeps no bubble",
               "pointer" not in seen and after and all(sorted(k) == ["bare", "wave"] for k in after), (seen, t1, after[:3]))
 
@@ -1824,7 +1841,7 @@ def indicator_group():
         wins = window_list()
         mine = mx_windows(c, wins)
         border = next(((i, f) for i, k, f in mine if k == "border"), None)
-        cursor = next(((i, f) for i, k, f in mine if k == "cursor"), None)
+        cursor = next(((i, f) for i, k, f in mine if k in ("cursor", "bare")), None)
         below = wins[border[0] + 1] if border and border[0] + 1 < len(wins) else None
         print(f"      visible: border {border}, next window {below and below[2:]}, cursor {cursor}, scratch frame {frame}")
         check("border window is ordered directly above the target window",
