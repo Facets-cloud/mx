@@ -33,6 +33,7 @@ final class Cursor {
     private var drawn: Bubble??  // what the layers show now; nil before the first drawing
     private var bounds = CGRect.zero  // the window's area relative to the tip
     private var glideEnd = 0.0
+    private var plain = false  // no bubble: the pill has a toast or Done to say
     private let root = CALayer()  // its origin is the tip
     private weak var rippling: CALayer?
     private let edge = CAShapeLayer(), fill = CAShapeLayer(), box = CAShapeLayer()
@@ -80,7 +81,8 @@ final class Cursor {
     /// Draws the pointer at its point, with the bubble unless `plain`, just above window `base`.
     func show(above base: CGWindowID, reorder: Bool, plain: Bool) {
         guard let p = point else { return }
-        draw(plain: plain)
+        self.plain = plain
+        draw()
         guard let w = window else { return }
         let f = bounds.offsetBy(dx: p.x, dy: p.y)
         if w.frame != f, now() >= glideEnd { w.setFrame(f, display: false) }
@@ -89,7 +91,7 @@ final class Cursor {
 
     /// Lays the bubble out beside the tip: below right, moved left at the screen's right edge
     /// and above the pointer at its bottom. The window keeps the tip where it is on screen.
-    private func draw(plain: Bool = false) {
+    private func draw() {
         let w = window ?? make()
         guard let p = point else { return }
         let b = plain ? nil : bubble

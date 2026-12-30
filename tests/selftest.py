@@ -492,8 +492,11 @@ def wait_for_window(c, app, timeout=10):
 
 def motion_group():
     """The background cursor glides between two buttons 330 pt apart; with Reduce Motion (forced
-    for the mx process, the user's setting is left alone) it is only ever at the start or the end."""
-    app, binary = build_app("MXLate", LATE_APP)
+    for the mx process, the user's setting is left alone) it is only ever at the start or the end.
+    A glide while the pill has a toast to say keeps the cursor without its bubble."""
+    if not gui_idle_gate("motion checks (one borrowed mouse click)"):
+        return
+    app, binary = build_app("MXLate", LATE_APP.replace(".accessory", ".regular"))  # mx borrows the front only for a regular app
     subprocess.run(["open", "-g", "-n", app], check=True)
     w = {"app": "MXLate", "role": "button"}
     try:
@@ -510,6 +513,18 @@ def motion_group():
             samples = json.loads(p.communicate(timeout=15)[0] or "[]")
             size = screen_size()
             ys = [y for _, ws in samples for y, wd, ht in ws if overlay_kind(wd, ht, size) in ("cursor", "bare")]
+            if not forced:
+                def under_toast():
+                    text, _ = c.call("click", name="Wait 420", force_mouse=True, **w)  # the borrow leaves a toast
+                    c.call("click", name="Wait 200", **w)
+                    return text
+                toasted, _, _ = sample_overlays(c, 4, under_toast)
+                both = [k for _, k in toasted if "wave" in k]
+                if both:
+                    check("motion: a glide under a toast keeps the cursor without its bubble",
+                          all("cursor" not in k for k in both), f"{sum('cursor' in k for k in both)} of {len(both)} samples")
+                else:
+                    not_run("motion: a glide under a toast", "no toast showed")
             c.call("done", summary="motion check")
             c.close()
             name = "Reduce Motion: the cursor jumps" if forced else "motion: the cursor glides"
