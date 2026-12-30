@@ -9,7 +9,7 @@ Call list_apps, then snapshot an app: each element gets a ref like e12 that clic
 Beyond app windows: snapshot scope menubar, extras or windows; app "system" for the menu bar extras and Control Center \
 (its sliders read and fill as percents; a role and name such as slider "display brightness" opens the panel if it is closed); menu, window, app, open (URLs, files, settings:<pane>), scroll, drag and clipboard. \
 A role and name ("button", "Send") also works and waits up to 3s for the element, so batch can plan across screens. \
-Actions return only what changed; screenshot shows the window with each element's ref drawn on it. \
+Actions return only what changed; what a web page changes later starts the next reply, under "since the last reply:". Screenshot shows the window with each element's ref drawn on it. \
 Work in the background by default; pass mode "front" or "watch" to start when the user wants to see the job \
 ("show me", "in front of me", "let me watch"). Pass typing "keys" for fields that ignore pasted text. \
 Never send, post, delete, pay or submit anything without asking the user first.

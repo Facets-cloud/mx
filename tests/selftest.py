@@ -351,36 +351,29 @@ def settle_checks():
 
     t = settled([[0, "a", "x"]], base=["a", "x"])
     check("settle: nothing changes -> done after 100 ms", 0.09 <= t < 0.15, t)
-    t = settled([[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"])
-    check("settle: tree changed, title lags 500 ms -> waits for the title, returns as it changes",
-          0.49 <= t < 0.53, t)
     t = settled([[0, "a", "x"], [0.05, "b", "x"]], base=["a", "x"])
-    check("settle: tree changed, title never does -> 100 ms + 700 ms more", 0.84 <= t < 0.9, t)
+    check("settle: tree changed -> returns ~100 ms after the change, with no wait for the title", 0.14 <= t < 0.2, t)
+    t = settled([[0, "b", "x"]], base=["a", "x"])
+    check("settle: tree changed at once -> ~0.1 s", 0.09 <= t < 0.15, t)
     t = settled([[0, "b", "y"]], base=["a", "x"])
-    check("settle: tree and title both changed -> no title wait", 0.09 <= t < 0.15, t)
+    check("settle: tree and title both changed -> ~0.1 s", 0.09 <= t < 0.15, t)
     t = settled([[i / 20, f"t{i}", "x"] for i in range(100)], base=["a", "x"])
     check("settle: tree never quiet -> 3 s cap", 2.99 <= t < 3.05, t)
 
-    # Title wait opt-in (fix3): fills and keys skip it, clicks keep it.
-    text, _ = c.call("_debug_settle", events=[[0, "a", "x"], [0.05, "b", "x"]], base=["a", "x"], title_wait=False)
-    t = float(text.split()[-1])
-    check("settle: tree changed, title wait off -> returns at ~100 ms after the change", 0.14 <= t < 0.2, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"]], base=["a", "x"], title_wait=False)
-    t = float(text.split()[-1])
-    check("settle: tree changed at once, title wait off -> ~0.1 s", 0.09 <= t < 0.15, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"], title_wait=True)
-    t = float(text.split()[-1])
-    check("settle: tree changed, title wait on, title lags 500 ms -> ~0.5 s", 0.49 <= t < 0.53, t)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"], [0.5, "b", "y"]], base=["a", "x"],
-                     batch=["fill", "fill", "click"])
-    print("      batch fill+fill+click:\n" + "\n".join("        " + l for l in text.splitlines()))
-    rows = [re.match(r"(\w+): settled at ([\d.]+) \(title wait (on|off)\)", l) for l in text.splitlines()]
-    ok = (len(rows) == 3 and all(rows)
-          and [(m.group(1), m.group(3)) for m in rows] == [("fill", "off"), ("fill", "off"), ("click", "on")]
-          and all(0.09 <= float(m.group(2)) < 0.15 for m in rows[:2]) and 0.49 <= float(rows[2].group(2)) < 0.53)
-    check("settle: batch fill+fill+click -> title wait only on the final settle", ok, text)
-    text, _ = c.call("_debug_settle", events=[[0, "b", "x"]], base=["a", "x"], batch=["fill", "key"])
-    check("settle: batch with no click -> title wait off throughout", text.count("(title wait off)") == 2, text)
+    def noted(events, notes, **kw):
+        text, _ = c.call("_debug_settle", events=events, notes=notes, base=["a", "x"], **kw)
+        return float(text.split()[-1])
+
+    t = noted([[0, "a", "x"], [0.01, "b", "x"]], [0.01])
+    check("settle: the app reports the change -> done 50 ms after it", 0.05 <= t < 0.07, t)
+    t = noted([[0, "a", "x"], [0.01, "b", "x"], [0.05, "c", "x"]], [0.01, 0.05])
+    check("settle: a second notification 40 ms later -> 50 ms after that one", 0.09 <= t < 0.11, t)
+    t = noted([[0, "a", "x"], [0.2, "b", "x"]], [0.01, 0.2], patience=0.35)
+    check("settle: a notification with no visible change doesn't end the wait for a late one", 0.24 <= t < 0.27, t)
+    t = noted([[0, "a", "x"], [0.2, "b", "x"]], [], patience=0.35)
+    check("settle: no notifications, change at 200 ms -> polling finds it", 0.29 <= t < 0.34, t)
+    t = noted([[0, "a", "x"]], [], patience=0.35)
+    check("settle: a press with no effect returns after its patience", 0.34 <= t < 0.39, t)
     c.close()
 
 
@@ -412,6 +405,230 @@ def press_checks():
         close_scratch(c, w, path)
         c.close()
         os.remove(path)
+
+
+LATE_APP = """
+import AppKit
+final class D: NSObject, NSApplicationDelegate {
+  var w: NSWindow!; let label = NSTextField(labelWithString: "never")
+  @objc func late(_ b: NSButton) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Double(b.tag) / 1000) { self.label.stringValue = "at \\(Date().timeIntervalSince1970)" }
+  }
+  func applicationDidFinishLaunching(_ n: Notification) {
+    w = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 420, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+    w.title = "MXLate"
+    for i in 0..<12 {
+      let b = NSButton(title: "Wait \\(200 + i * 20)", target: self, action: #selector(late)); b.tag = 200 + i * 20
+      b.frame = NSRect(x: 20, y: 20 + i * 30, width: 120, height: 24); w.contentView!.addSubview(b)
+    }
+    label.frame = NSRect(x: 160, y: 20, width: 240, height: 20); w.contentView!.addSubview(label)
+    for i in 0..<300 {  // a big window: one walk takes 30 ms or so
+      let t = NSTextField(labelWithString: "row"); t.frame = NSRect(x: 160 + i % 10 * 25, y: 50 + i / 10 * 12, width: 24, height: 12); w.contentView!.addSubview(t)
+    }
+    w.orderFrontRegardless()
+  }
+}
+let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.delegate = d; a.run()
+"""
+
+
+def build_app(name, src):
+    """Compiles `src` into tests/scratch/<name>.app and returns (app, binary)."""
+    app = os.path.join(ROOT, "tests", "scratch", f"{name}.app")
+    macos = os.path.join(app, "Contents", "MacOS")
+    os.makedirs(macos, exist_ok=True)
+    with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key>'
+                f'<string>dev.mx.{name.lower()}</string><key>CFBundleExecutable</key><string>{name}</string>'
+                '<key>CFBundlePackageType</key><string>APPL</string></dict></plist>')
+    with open(os.path.join(app, "main.swift"), "w") as f:
+        f.write(src)
+    subprocess.run(["swiftc", os.path.join(app, "main.swift"), "-o", os.path.join(macos, name)], check=True)
+    return app, os.path.join(macos, name)
+
+
+WEB_APP = """
+import AppKit
+import WebKit
+let html = #\"\"\"
+<!doctype html><p id=out>nothing yet</p><script>
+let n = {};
+const add = (name, event, ms, words) => {
+  const b = document.createElement('div'); b.tabIndex = 0; b.setAttribute('role', 'button'); b.textContent = name; b.style.padding = '6px';
+  b.addEventListener(event, e => {
+    if (event == 'keydown' && e.key != 'Enter') return;
+    n[name] = (n[name] || 0) + 1; setTimeout(() => out.textContent = words, ms);
+  });
+  document.body.append(b);
+};
+add('Slow A', 'click', 350, 'alpha'); add('Slow B', 'click', 600, 'bravo'); add('Slow C', 'click', 800, 'charlie');
+add('Keys only', 'keydown', 0, 'delta'); add('Mouse only', 'pointerdown', 0, 'echo');
+add('Retitle', 'click', 0, 'loading');
+document.body.lastChild.addEventListener('click', () => setTimeout(() => { out.textContent = 'loaded'; document.title = 'Renamed'; }, 400));
+</script>
+\"\"\"#
+final class D: NSObject, NSApplicationDelegate {
+  var w: NSWindow!, v: WKWebView!
+  func applicationDidFinishLaunching(_ n: Notification) {
+    w = NSWindow(contentRect: NSRect(x: 140, y: 140, width: 420, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+    w.title = "MXWebTest"; v = WKWebView(frame: w.contentLayoutRect); w.contentView = v
+    v.loadHTMLString(html, baseURL: nil); w.orderFrontRegardless()
+    Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+      if let t = self.v.title, !t.isEmpty, self.w.title != t { self.w.title = t }
+      self.v.evaluateJavaScript("JSON.stringify(n)") { r, _ in
+        try? (r as? String)?.write(toFile: CommandLine.arguments.last!, atomically: true, encoding: .utf8) } }
+  }
+}
+let a = NSApplication.shared; a.setActivationPolicy(.accessory); let d = D(); a.delegate = d; a.run()
+"""
+
+
+def wait_for_window(c, app, timeout=10):
+    """`open` returns before the app has a window; a click then fails."""
+    deadline = time.time() + timeout
+    while c.call("snapshot", app=app)[1] and time.time() < deadline:
+        time.sleep(0.1)
+
+
+def motion_group():
+    """The background cursor glides between two buttons 330 pt apart; with Reduce Motion (forced
+    for the mx process, the user's setting is left alone) it is only ever at the start or the end.
+    A glide while the pill has a toast to say keeps the cursor without its bubble."""
+    if not gui_idle_gate("motion checks (one borrowed mouse click)"):
+        return
+    app, binary = build_app("MXLate", LATE_APP.replace(".accessory", ".regular"))  # mx borrows the front only for a regular app
+    subprocess.run(["open", "-g", "-n", app], check=True)
+    w = {"app": "MXLate", "role": "button"}
+    try:
+        for forced in (False, True):
+            c = Client(env={"MX_FORCE_REDUCE_MOTION": "1"} if forced else None)
+            c.request("initialize", {"protocolVersion": "2025-06-18"})
+            wait_for_window(c, "MXLate")
+            c.call("start", title="mx motion check", mode="background")
+            c.call("click", name="Wait 200", **w)
+            js = SAMPLER.replace("[w.kCGWindowBounds.Width,", "[w.kCGWindowBounds.Y, w.kCGWindowBounds.Width,").replace("delay(0.02)", "delay(0.005)")
+            p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", js % (c.p.pid, 4000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p.stderr.readline()  # "watching"
+            c.call("click", name="Wait 420", **w)
+            samples = json.loads(p.communicate(timeout=15)[0] or "[]")
+            size = screen_size()
+            ys = [y for _, ws in samples for y, wd, ht in ws if overlay_kind(wd, ht, size) in ("cursor", "bare")]
+            if not forced:
+                def under_toast():
+                    text, _ = c.call("click", name="Wait 420", force_mouse=True, **w)  # the borrow leaves a toast
+                    c.call("click", name="Wait 200", **w)
+                    return text
+                toasted, _, _ = sample_overlays(c, 4, under_toast)
+                both = [k for _, k in toasted if "wave" in k]
+                if both:
+                    check("motion: a glide under a toast keeps the cursor without its bubble",
+                          all("cursor" not in k for k in both), f"{sum('cursor' in k for k in both)} of {len(both)} samples")
+                else:
+                    not_run("motion: a glide under a toast", "no toast showed")
+            c.call("done", summary="motion check")
+            c.close()
+            name = "Reduce Motion: the cursor jumps" if forced else "motion: the cursor glides"
+            if not ys:
+                not_run(name, "the test window is not on screen (another Space?)")
+                continue
+            between = sorted({y for y in ys if min(ys[0], ys[-1]) + 2 < y < max(ys[0], ys[-1]) - 2})
+            check(name, abs(ys[0] - ys[-1]) > 250 and bool(between) != forced, (ys[0], ys[-1], between))
+    finally:
+        subprocess.run(["pkill", "-f", binary])
+        subprocess.run(["rm", "-rf", "--", app])
+
+
+def web_press_group():
+    """One click on a web button that reacts slowly (350 to 800 ms) triggers it once; one that
+    ignores AXPress still gets return, then the mouse. A title and text that change 400 ms after
+    a click's first effect are reported once: normally at the start of the next reply, whichever tool it is from.
+    In a small WKWebView app built here, which counts what each button received."""
+    if not gui_idle_gate("web press checks (one borrowed mouse click)"):
+        return
+    app, binary = build_app("MXWebTest", WEB_APP)
+    counts = os.path.join(app, "counts.json")
+    subprocess.run(["open", "-g", "-n", app, "--args", counts], check=True)
+    c = Client()
+    c.request("initialize", {"protocolVersion": "2025-06-18"})
+    try:
+        c.call("start", title="mx web press check")
+        w = {"app": "MXWebTest", "role": "button"}
+        deadline = time.time() + 10
+        while "Slow A" not in c.call("snapshot", app="MXWebTest")[0] and time.time() < deadline:
+            time.sleep(0.2)
+        # Return needs a key window, and a window that never was key takes a first click only to
+        # become it. AXPress alone doesn't do that, so click once with the mouse.
+        for _ in range(3):  # a busy Mac can be too slow to bring the window to the front
+            text, is_err = c.call("click", name="Keys only", force_mouse=True, **w)
+            if not is_err:
+                break
+        else:
+            not_run("web press checks", f"the test window could not be made active: {text}")
+            return
+        got = {}
+        for name in ["Slow A", "Slow B", "Slow C", "Keys only", "Mouse only"]:
+            t0 = time.time()
+            text, is_err = c.call("click", name=name, **w)
+            ms = (time.time() - t0) * 1000
+            time.sleep(1)  # past the longest delay, and the app's next write
+            with open(counts) as f:
+                got[name] = (json.load(f).get(name, 0), text.splitlines()[0])
+            print(f"      {name}: received {got[name][0]}, {ms:.0f} ms, {got[name][1]}")
+        for name in ["Slow A", "Slow B", "Slow C"]:
+            check(f"web press: {name} triggers once and is reported", got[name][0] == 1 and got[name][1].endswith("(pressed)"), got[name])
+        check("web press: a control that ignores AXPress still gets return",
+              got["Keys only"][0] == 1 and "pressed return" in got["Keys only"][1], got["Keys only"])
+        check("web press: and then the mouse", got["Mouse only"][0] == 1 and "clicked at" in got["Mouse only"][1], got["Mouse only"])
+        # On a busy Mac the click itself can take longer than the 400 ms and already carry them.
+        replies = [c.call("click", name="Retitle", scope="window", **w)[0], c.call("list_apps")[0], c.call("list_apps")[0]]
+        late = replies[1].split("\n\n")[0] if replies[1].startswith("since the last reply:\n") else ""
+        seen = [[word in r for r in (replies[0], late, replies[2])] for word in ('"loaded"', "title: Renamed")]
+        check("web press: a late title and text are reported once, in the click's reply or at the start of the next",
+              all(s.count(True) == 1 and not s[2] for s in seen), (seen, replies[0], replies[1][:300], replies[2][:100]))
+        c.call("done", summary="web press check")
+    finally:
+        c.close()
+        subprocess.run(["pkill", "-f", binary])
+        subprocess.run(["rm", "-rf", "--", app])
+
+
+def late_effect_group():
+    """A press whose effect lands around the end of mx's patience (200 to 420 ms) in a small app
+    built here: whatever changed 15 ms or more before the reply is in it, and never next to
+    "no visible effect"."""
+    app, binary = build_app("MXLate", LATE_APP)
+    subprocess.run(["open", "-g", "-n", app], check=True)
+    c = Client()
+    c.request("initialize", {"protocolVersion": "2025-06-18"})
+    w = {"app": "MXLate"}
+    try:
+        wait_for_window(c, "MXLate")
+        c.call("start", title="mx late effect check")
+        missed, wrong, gaps, reported = [], [], [], 0
+        for ms in list(range(200, 440, 20)) * 3:
+            text, is_err = c.call("click", role="button", name=f"Wait {ms}", **w)
+            replied = time.time()
+            if is_err:
+                missed.append((ms, text))
+                break
+            time.sleep(0.5)  # past the longest delay
+            at = float(re.search(r'"at ([\d.]+)"', c.call("snapshot", interactive=False, **w)[0]).group(1))
+            seen = "~" in text
+            reported += seen
+            if not seen:
+                gaps.append(round((replied - at) * 1000))
+            if not seen and replied - at > 0.015:
+                missed.append((ms, round(replied - at, 3), text))
+            if seen == ("no visible effect" in text):
+                wrong.append((ms, text))
+        print(f"      {reported} of 36 effects reported; the others changed this many ms before the reply: {gaps}")
+        check("late effect: whatever changed before the reply is in it", not missed, missed)
+        check("late effect: the result line agrees with the diff", not wrong, wrong)
+        c.call("done", summary="late effect check")
+    finally:
+        c.close()
+        subprocess.run(["pkill", "-f", binary])
+        subprocess.run(["rm", "-rf", "--", app])
 
 
 def ax_checks():
@@ -804,6 +1021,8 @@ def idle_wait_checks(c, ref, w):
 
 
 SAMPLER = """ObjC.import('CoreGraphics');
+$.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+console.log('watching');  // to stderr: osascript takes from 0.1 s to seconds to start
 var pid = %d, end = Date.now() + %d, out = [];
 while (Date.now() < end) {
   var all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)));
@@ -817,18 +1036,24 @@ JSON.stringify(out);"""
 def sample_overlays(c, seconds, action):
     """Samples mx's on-screen windows (CGWindowListCopyWindowInfo, owner = mx's pid) every
     ~20 ms while action() runs. Returns (samples, t0, t1): samples are (epoch s, kinds)
-    with each window that carries a tag as "pointer" (screen-sized) or "wave" (24 pt
-    high); the border has no text and is left out. t0/t1 bracket the action."""
+    with each window as in overlay_kind; the border is left out. t0/t1 bracket the action."""
     p = subprocess.Popen(["osascript", "-l", "JavaScript", "-e", SAMPLER % (c.p.pid, int(seconds * 1000))],
-                         stdout=subprocess.PIPE, text=True)
-    time.sleep(0.4)  # osascript start-up
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p.stderr.readline()  # "watching"
     t0 = time.time()
     action()
     t1 = time.time()
     raw = json.loads(p.communicate(timeout=seconds + 10)[0] or "[]")
     sw, sh = screen_size()
-    kinds = lambda ws: [("pointer" if (wd, ht) == (sw, sh) else "wave") for wd, ht in ws if (wd, ht) == (sw, sh) or ht == 24]
+    kinds = lambda ws: [k for k in (overlay_kind(wd, ht, (sw, sh)) for wd, ht in ws) if k != "border"]
     return [(t / 1000, kinds(ws)) for t, ws in raw], t0, t1
+
+
+def overlay_kind(wd, ht, screen):
+    """An mx window by its size: "pointer" (front mode, screen-sized), "wave" (the pill, 24 pt
+    high), "cursor" (background cursor with its bubble), "bare" (without one) or "border"."""
+    return ("pointer" if (wd, ht) == screen else "wave" if ht == 24 else "bare" if (wd, ht) == (52, 52)
+            else "cursor" if ht < 90 else "border")
 
 
 def screen_size():
@@ -839,7 +1064,7 @@ def screen_size():
 
 def one_indicator(name, samples, want=None):
     """Checks no sample had more than one tag-text window, and that `want` showed at some point."""
-    most = max((len(k) for _, k in samples), default=0)
+    most = max((sum(x != "bare" for x in k) for _, k in samples), default=0)
     seen = {x for _, k in samples for x in k}
     ok = samples and most <= 1 and (want is None or want in seen)
     check(f"one tag: {name}", ok, f"{len(samples)} samples, at most {most} tag windows at once, seen {sorted(seen)}")
@@ -847,14 +1072,14 @@ def one_indicator(name, samples, want=None):
 
 
 def indicator_checks(c, ref, w):
-    """Exactly one tag at a time, read from the window list: the waveform alone in
-    background mode, the pointer alone during a borrow and in front mode, the borrow toast
-    on the waveform only after the pointer is gone, and Done on whichever is active."""
+    """Exactly one tag at a time, read from the window list: the cursor in background mode,
+    a borrow included, the pointer in front mode, the borrow toast on the pill while the
+    cursor has no bubble, and Done on the pill or the pointer."""
     made = finder_front()
     try:
         c.call("start", title="indicator", mode="background")
         samples, _, _ = sample_overlays(c, 1.5, lambda: c.call("fill", ref=ref, text="wave", **w))
-        seen = one_indicator("background mode shows the waveform only", samples, "wave")
+        seen = one_indicator("background mode shows the cursor", samples, "cursor")
         check("one tag: no pointer in background mode", "pointer" not in seen, seen)
 
         out = {}
@@ -863,21 +1088,20 @@ def indicator_checks(c, ref, w):
             wait_user_idle()
             finder_front()
             out["b"] = c.call("click", ref=ref, force_mouse=True, **w)
-        samples, t0, t1 = sample_overlays(c, 3.0, borrowed)  # room after a slow (1.2 s) borrow
+        samples, t0, t1 = sample_overlays(c, 8.0, borrowed)  # room after a slow borrow
         print(f"      borrow under the sampler: {out['b'][0].splitlines()[0]}")
-        seen = one_indicator("during a borrow (pointer) and after it (toast on the waveform)", samples, "pointer")
-        last_pointer = max((t for t, k in samples if "pointer" in k), default=None)
-        after = [k for t, k in samples if t > t1 + 0.3]
-        check("one tag: the toast waveform follows the borrow, the pointer is gone",
-              last_pointer is not None and after and all(k == ["wave"] for k in after), (last_pointer, t1, after[:3]))
+        seen = one_indicator("during a borrow (cursor) and after it (toast on the pill)", samples, "cursor")
+        after = [k for t, k in samples if t1 + 0.3 < t < t1 + 2]  # the toast stays 2.5 s
+        check("one tag: the toast pill follows the borrow, the cursor keeps no bubble",
+              "pointer" not in seen and after and all(sorted(k) == ["bare", "wave"] for k in after), (seen, t1, after[:3]))
 
         c.call("start", title="indicator", mode="front")
         samples, _, _ = sample_overlays(c, 1.5, lambda: c.call("fill", ref=ref, text="front", **w))
         one_indicator("front mode shows the pointer", samples, "pointer")
         first = min((t for t, k in samples if "pointer" in k), default=None)
         later = {x for t, k in samples if first is not None and t >= first for x in k}
-        # The background waveform from before is up until the pointer replaces it, never after.
-        check("one tag: no waveform once the pointer is up in front mode", later == {"pointer"}, later)
+        # The background cursor from before is up until the pointer replaces it, never after.
+        check("one tag: no cursor or pill once the pointer is up in front mode", later == {"pointer"}, later)
         samples, _, _ = sample_overlays(c, 1.0, lambda: c.call("done", summary="front done"))
         one_indicator("done in front mode (on the pointer)", samples, "pointer")
 
@@ -885,7 +1109,7 @@ def indicator_checks(c, ref, w):
         c.call("start", title="indicator", mode="background")
         c.call("fill", ref=ref, text="bg", **w)
         samples, _, _ = sample_overlays(c, 1.0, lambda: c.call("done", summary="background done"))
-        seen = one_indicator("done in background mode (next to the waveform)", samples, "wave")
+        seen = one_indicator("done in background mode (on the pill)", samples, "wave")
         check("one tag: no pointer at background done", "pointer" not in seen, seen)
         c.call("start", title="mx self-test", mode="background")
     finally:
@@ -1543,12 +1767,12 @@ def window_list():
 
 
 def mx_windows(c, wins):
-    """mx's windows in `wins`, as (index, kind, frame): pointer (screen-sized), wave (24 pt high) or border."""
-    sw, sh = screen_size()
+    """mx's windows in `wins`, as (index, kind, frame); see overlay_kind."""
+    screen = screen_size()
     out = []
     for i, (_, pid, _, _, f) in enumerate(wins):
         if pid == c.p.pid:
-            out.append((i, "pointer" if f[2:] == (sw, sh) else "wave" if f[3] == 24 else "border", f))
+            out.append((i, overlay_kind(f[2], f[3], screen), f))
     return out
 
 
@@ -1577,11 +1801,10 @@ def close_finder_window(wid):
 
 
 def indicator_group():
-    """Border + waveform on a scratch TextEdit window: the border is ordered directly above
-    the window; a Finder window covering it hides the border and shows the pill at the
-    bottom of the screen; uncovered, the border and the waveform below the window come
-    back; at most one tag-text overlay at a time (indicator_checks); one screenshot."""
-    if not gui_idle_gate("indicator checks (border, waveform, pill, screenshot)"):
+    """Border + cursor on a scratch TextEdit window: the border is ordered directly above
+    the window; a Finder window covering it hides both and shows the pill at the bottom
+    of the screen; uncovered, the border comes back with the cursor directly above it; at most one tag-text overlay at a time (indicator_checks); one screenshot."""
+    if not gui_idle_gate("indicator checks (border, cursor, pill, screenshot)"):
         return
     scratch_dir = os.path.join(ROOT, "tests", "scratch")
     os.makedirs(scratch_dir, exist_ok=True)
@@ -1617,7 +1840,7 @@ def indicator_group():
         kinds = [k for _, k, _ in mine]
         wave = next((f for _, k, f in mine if k == "wave"), None)
         print(f"      covered: mx windows {[(k, f) for _, k, f in mine]}")
-        check("covered window: the border hides", "border" not in kinds, mine)
+        check("covered window: the border and the cursor hide", kinds == ["wave"], mine)
         check("covered window: the waveform shows as a pill at the bottom center of the screen",
               wave is not None and abs(wave[0] + wave[2] / 2 - sw / 2) <= 2 and wave[1] > sh - 200, (wave, sw, sh))
         # fix20: the fallback says why on stderr, naming the covering app, so a recording that
@@ -1626,23 +1849,25 @@ def indicator_group():
         check("covered window: stderr says the border is hidden and names Finder",
               any("TextEdit window is covered by" in l and "Finder" in l for l in hidden), hidden)
 
-        # Visible again: the border directly above the window, the waveform below it.
+        # Visible again: the border directly above the window, the cursor directly above that.
         move_finder_window(fw, [sw - 520, 120, sw - 40, 480])
         c.call("fill", ref=ref, text="visible", **w)
         time.sleep(0.5)
         wins = window_list()
         mine = mx_windows(c, wins)
         border = next(((i, f) for i, k, f in mine if k == "border"), None)
-        wave = next((f for _, k, f in mine if k == "wave"), None)
+        cursor = next(((i, f) for i, k, f in mine if k in ("cursor", "bare")), None)
         below = wins[border[0] + 1] if border and border[0] + 1 < len(wins) else None
-        print(f"      visible: border {border}, next window {below and below[2:]}, wave {wave}, scratch frame {frame}")
+        print(f"      visible: border {border}, next window {below and below[2:]}, cursor {cursor}, scratch frame {frame}")
         check("border window is ordered directly above the target window",
               border and below and below[2] == "TextEdit" and below[4] == tuple(frame), (border, below, frame))
         check("border is the window frame plus 3 pt each side",
               border and border[1] == (frame[0] - 3, frame[1] - 3, frame[2] + 6, frame[3] + 6), (border, frame))
-        check("waveform sits centered just below the window",
-              wave and abs(wave[0] + wave[2] / 2 - (frame[0] + frame[2] / 2)) <= 1 and 0 <= wave[1] - (frame[1] + frame[3]) <= 10,
-              (wave, frame))
+        # The tip is 26 pt in from the cursor window's top left corner.
+        check("cursor is ordered directly above the border, its tip inside the window",
+              cursor and border and cursor[0] == border[0] - 1 and frame[0] < cursor[1][0] + 26 < frame[0] + frame[2]
+              and frame[1] < cursor[1][1] + 26 < frame[1] + frame[3], (cursor, border, frame))
+        check("no pill while the cursor shows", not any(k == "wave" for _, k, _ in mine), mine)
         check("at most one tag-text overlay (border carries no text)", sum(k != "border" for _, k, _ in mine) <= 1, mine)
         check("the hidden-border line is logged once, not every tick",
               sum("border hidden" in l for l in c.stderr) == len(hidden), [l for l in c.stderr if "border hidden" in l])
@@ -1804,8 +2029,8 @@ def fix11_group(borrows=True):
     """Borrow speed and pill text with the indicator up: three force_mouse clicks on a
     scratch TextEdit window, each borrowing the front from Finder (≤ 400 ms each, with
     mx's per-phase stderr line printed), then three rapid tag changes and a screenshot,
-    cropped to the pill wherever it is (tests/scratch/pill-after-rapid-changes.png).
-    borrows=False runs only the pill part."""
+    cropped to the cursor's bubble (tests/scratch/pill-after-rapid-changes.png).
+    borrows=False runs only that part."""
     if not gui_idle_gate("fix11 checks (3 borrows, pill after rapid tag changes)"):
         return
     scratch_dir = os.path.join(ROOT, "tests", "scratch")
@@ -1858,7 +2083,7 @@ def fix11_group(borrows=True):
             c.call("fill", ref=ref, text=t, **w)
         content, is_err = c.call_content("screenshot", full=True, marks=False, _with_overlay=True, **w)
         img = next((x for x in content if x.get("type") == "image"), None)
-        pill = next((f for _, k, f in mx_windows(c, window_list()) if k == "wave"), None)
+        pill = next((f for _, k, f in mx_windows(c, window_list()) if k == "cursor"), None)
         saved = False
         if not is_err and img and pill:
             full = os.path.join(scratch_dir, "pill-full.png")
@@ -1872,8 +2097,8 @@ def fix11_group(borrows=True):
                             str(int((pill[1] - 8) * s)), str(int((pill[0] - 20) * s)), full, "--out", out], capture_output=True)
             os.remove(full)
             saved = os.path.exists(out)
-            print(f"      saved {out}, pill at {pill} (read it: the tag must be legible)")
-        check("pill crop after 3 rapid tag changes saved", saved, (pill, content[0].get("text", "")[:200]))
+            print(f"      saved {out}, cursor at {pill} (read it: the tag must be legible)")
+        check("cursor crop after 3 rapid tag changes saved", saved, (pill, content[0].get("text", "")[:200]))
         c.call("done", summary="fix11 check")
     finally:
         close_finder_window(fw)
@@ -1893,12 +2118,12 @@ def gone_within(c, limit, since):
 
 
 def fix12_group(front_eof=True):
-    """Spinner pill, "mx · " prefix, 10 s idle hide and hide on stdin EOF, on a scratch
-    TextEdit window: three rapid tag changes then a screenshot cropped to the pill
-    (tests/scratch/spinner-pill.png), the pill's text; no done, so the overlay must be gone
+    """Cursor bubble, "mx · " prefix, 10 s idle hide and hide on stdin EOF, on a scratch
+    TextEdit window: three rapid tag changes then a capture of the cursor
+    (tests/scratch/cursor-bubble.png), the bubble's text; no done, so the overlay must be gone
     within 10.5 s of the last call; front mode, the pointer tag; then stdin EOF, gone within 1 s.
     front_eof=False stops after the idle hide."""
-    if not gui_idle_gate("fix12 checks (spinner pill, mx prefix, idle and EOF hide)"):
+    if not gui_idle_gate("fix12 checks (cursor bubble, mx prefix, idle and EOF hide)"):
         return
     scratch_dir = os.path.join(ROOT, "tests", "scratch")
     fname = f"mx-selftest-{os.getpid()}.txt"
@@ -1924,15 +2149,16 @@ def fix12_group(front_eof=True):
         for t in ("a", "bb", "ccc"):
             c.call("fill", ref=ref, text=t, **w)
         last = time.time()
-        # The pill window itself, by id: a window of the user's can cover the pill in a screen capture.
-        pid_wins = [r for r in window_list() if r[1] == c.p.pid and r[4][3] == 24]
-        out = os.path.join(scratch_dir, "spinner-pill.png")
+        # The cursor window itself, by id: a window of the user's can cover it in a screen capture.
+        wins = window_list()
+        pid_wins = [wins[i] for i, k, _ in mx_windows(c, wins) if k == "cursor"]
+        out = os.path.join(scratch_dir, "cursor-bubble.png")
         if pid_wins:
             subprocess.run(["screencapture", "-x", "-o", f"-l{pid_wins[0][0]}", out], capture_output=True)
         tags, _ = c.call("_debug_tags")
-        print(f"      saved {out} (read it: legible, \"mx · \", a spinner, no bars); {tags!r}")
-        check("pill capture after 3 rapid tag changes saved", bool(pid_wins) and os.path.exists(out), pid_wins)
-        check("pill text starts with \"mx · \"", "\npill: mx · " in tags, tags)
+        print(f"      saved {out} (read it: legible, \"mx\" over the step); {tags!r}")
+        check("cursor capture after 3 rapid tag changes saved", bool(pid_wins) and os.path.exists(out), pid_wins)
+        check("cursor bubble reads mx and the step", tags.startswith("pointer: mx · Paste 3 characters\n"), tags)
 
         took = gone_within(c, 10.5, last)
         print(f"      no done: overlay gone {took if took is None else round(took, 2)} s after the last call")
@@ -1941,9 +2167,9 @@ def fix12_group(front_eof=True):
         if not front_eof:
             return
         c.call("start", title="mx fix12 check", mode="front")
-        c.call("fill", ref=ref, text="front", **w)
+        filled, _ = c.call("fill", ref=ref, text="front", **w)
         tags, _ = c.call("_debug_tags")
-        check("front mode: pointer tag starts with \"mx · \"", tags.startswith("pointer: mx · "), tags)
+        check("front mode: pointer tag starts with \"mx · \"", tags.startswith("pointer: mx · "), (tags, filled[:200]))
 
         up = bool(mx_windows(c, window_list()))
         c.p.stdin.close()
@@ -1965,13 +2191,13 @@ def fix12_group(front_eof=True):
 
 def fix13_group():
     """Background mode keeps one indicator in one place: on a scratch TextEdit window that
-    is frontmost, three fills while mx's windows are sampled (no pointer ever, the pill up
-    throughout), the pill's step text right after the last fill
-    (tests/scratch/fix13-pill-step.png) and the title 1.5 s later; a force_mouse click
-    that borrows the front from a Finder window of our own (pointer during the borrow,
-    gone after with the pill back); a screenshot whose capture never answers
+    is frontmost, three fills while mx's windows are sampled (the cursor up throughout, no
+    front-mode pointer or pill), the step in its bubble right after the last fill
+    (tests/scratch/fix13-cursor-step.png) and no bubble 1.5 s later; what it says when a
+    step needs a yes and when one fails; a force_mouse click that borrows the front from a
+    Finder window of our own (the cursor during it, the toast pill after); a screenshot whose capture never answers
     (`_fake_capture_hang`) errors in about 5 s and a read right after works."""
-    if not gui_idle_gate("fix13 checks (background pill only, screenshot timeout)"):
+    if not gui_idle_gate("fix13 checks (background cursor only, screenshot timeout)"):
         return
     scratch_dir = os.path.join(ROOT, "tests", "scratch")
     fname = f"mx-selftest-{os.getpid()}.txt"
@@ -1997,15 +2223,16 @@ def fix13_group():
         front = frontmost()
         print(f"      frontmost before the fills: {front}")
 
-        out = os.path.join(scratch_dir, "fix13-pill-step.png")
+        out = os.path.join(scratch_dir, "fix13-cursor-step.png")
         got = {}
 
         def fills():
             for t in ("a", "bb", "ccc"):
                 c.call("fill", ref=ref, text=t, **w)
-            pill = [r for r in window_list() if r[1] == c.p.pid and r[4][3] == 24]
-            if pill:
-                subprocess.run(["screencapture", "-x", "-o", f"-l{pill[0][0]}", out], capture_output=True)
+            wins = window_list()
+            cursor = [wins[i] for i, k, _ in mx_windows(c, wins) if k == "cursor"]
+            if cursor:
+                subprocess.run(["screencapture", "-x", "-o", f"-l{cursor[0][0]}", out], capture_output=True)
             got["step"] = c.call("_debug_tags")[0]
 
         samples, t0, t1 = sample_overlays(c, 4, fills)
@@ -2014,13 +2241,24 @@ def fix13_group():
         check("background, TextEdit frontmost: no pointer window during 3 fills",
               front == "com.apple.TextEdit" and samples and not any("pointer" in k for _, k in samples),
               (front, sorted({x for _, k in samples for x in k})))
-        check("background: the pill is up throughout the fills", during and all("wave" in k for k in during),
-              sum("wave" not in k for k in during))
-        check("pill reads \"mx · Paste 3 characters\" right after a fill",
-              "\npill: mx · Paste 3 characters" in got.get("step", "") and os.path.exists(out), got.get("step"))
+        up = [k in (["cursor"], ["bare"]) for k in during]
+        check("background: the cursor alone is up throughout the fills", up and all(up), up.count(False))
+        check("the bubble reads \"mx · Paste 3 characters\" right after a fill",
+              got.get("step", "").startswith("pointer: mx · Paste 3 characters\n") and os.path.exists(out), got.get("step"))
         time.sleep(1.5)
         tags, _ = c.call("_debug_tags")
-        check("1.5 s later the pill reads the title", "\npill: mx · mx fix13 check" in tags and "pointer: -" in tags, tags)
+        kinds = [k for _, k, _ in mx_windows(c, window_list()) if k != "border"]
+        check("1.5 s later the cursor is a bare pointer", kinds == ["bare"] and tags.startswith("pointer: -\npill: -"), (kinds, tags))
+
+        text, is_err = c.call("menu", path=["Edit", "Delete"], **w)
+        tags, _ = c.call("_debug_tags")
+        check("confirm gate: refused, and the cursor asks for a yes",
+              is_err and text.startswith("refused") and tags.startswith("pointer: mx needs a yes · Menu Edit"), (text[:120], tags))
+        text, is_err = c.call("click", role="button", name="no such button", **w)
+        time.sleep(1.5)
+        tags, _ = c.call("_debug_tags")
+        check("failed step: the cursor says why, and keeps saying it", is_err and tags.startswith("pointer: mx stopped · no button"),
+              (text[:120], tags))
 
         sw, _ = screen_size()
         fw = new_finder_window([sw - 520, 120, sw - 40, 480])  # Finder in front, so the click borrows
@@ -2030,10 +2268,10 @@ def fix13_group():
         during = [k for t, k in samples if t0 <= t <= t1]
         after = [k for t, k in samples if t > t1 + 0.1]
         print(f"      click: {text.splitlines()[0]}; {len(during)} samples during, {len(after)} after")
-        check("force_mouse click: the pointer shows during the borrow",
-              not is_err and "borrowed front" in text and any("pointer" in k for k in during), text.splitlines()[0])
-        check("force_mouse click: pointer gone after, pill back",
-              after and not any("pointer" in k for k in after) and all("wave" in k for k in after), after[:3])
+        check("force_mouse click: the cursor shows during the borrow",
+              not is_err and "borrowed front" in text and any("cursor" in k for k in during), text.splitlines()[0])
+        check("force_mouse click: the toast pill after, no front-mode pointer",
+              after and not any("pointer" in k for _, k in samples) and all("wave" in k for k in after), after[:3])
 
         t = time.time()
         text, is_err = c.call("screenshot", _fake_capture_hang=True, **w)
@@ -2538,7 +2776,7 @@ ONLY = {"protocol": protocol_checks, "settle": settle_checks, "diff": with_clien
         "audit": audit_checks, "finder": finder_rename_group, "drag": drag_target_group,
         "placement": with_client(pill_place_checks), "donepill": done_pill_group,
         "fix22rules": with_client(fix22_rule_checks), "fix23rules": with_client(press_effect_checks),
-        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks}
+        "fileitem": with_client(file_item_checks), "fix22": fix22_group, "press": press_checks, "late": late_effect_group, "web": web_press_group, "motion": motion_group}
 
 
 if __name__ == "__main__":

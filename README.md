@@ -55,14 +55,18 @@ e19 slider "display brightness" = "68%"
 
 It acts by ref (`click e12`), or by role and name (`button "Send"`), which
 waits up to 3 s for the element to appear, so a `batch` can plan screens it
-hasn't seen yet. After each action mx waits for the window to settle (no
-change for 100 ms) and returns only what changed: `+` added, `-` removed,
-`~` changed. Refs stay the same while an element stays on screen, so the
+hasn't seen yet. After each action mx waits for the window to settle and
+returns only what changed: `+` added, `-` removed, `~` changed. It listens
+for the app's own change notifications (settled: quiet for 50 ms), and polls
+apps that send none (settled: no change for 100 ms). Refs stay the same while an element stays on screen, so the
 agent rarely needs a second snapshot.
 
 Measured on a real Mac:
 
 - A Slack window snapshot: about 117 ms for 268 elements.
+- A click that changes a native 300-element window: about 270 ms, settle
+  included. What a web page changes after the reply (a late title, loaded
+  content) comes at the start of the next reply, under `since the last reply:`.
 - A fill: about 200 ms, settle included.
 - A borrowed step (see below): 200 to 400 ms from taking the front to
   handing it back.
@@ -105,14 +109,16 @@ passes to `start` wins.
 ### The indicator
 
 While a session is open, mx draws a thin blue border around the window it
-works in. In background mode a small pill sits under the window with a
-spinner and the current step, such as `mx · Paste 24 characters` or
-`mx · 3/7 Press cmd+a`, and the session title between calls. When the window
-is covered, the pill moves to the bottom of the screen. In front and watch
-modes the step rides on a pointer at the element instead, with a ripple on
-each click. The border and pill sit just above the target window, so your
-own windows still cover them. After `done` they show the summary and fade
-out. Screenshots leave them out.
+works in. In background mode mx has its own cursor in that window: it goes to
+each element with a bubble naming the step, such as `Paste 24 characters` or
+`3/7 Press cmd+a`, ripples on a click, and is a bare pointer between steps. It
+turns orange when a step needs your yes and red when one could not finish.
+It never moves your own mouse pointer, and no step waits for it.
+When the window is covered, the cursor hides and a small pill at the bottom of
+the screen shows the step. In front and watch modes the step rides on a
+pointer above all windows instead. The border and cursor sit just above the
+target window, so your own windows still cover them. After `done` a pill
+shows the summary and fades out. Screenshots leave all of it out.
 
 ## Install
 
@@ -335,8 +341,8 @@ lower logging; it gets the `mx config set` command to hand to you.
   on secure input for a password prompt, finish that prompt yourself.
 - **Permission prompts** need you. mx can't click Allow, by design.
 - **Spaces.** Screenshots need the window on the current Space and not
-  minimized. A window on another Space hides the border and moves the pill
-  to the bottom of the screen.
+  minimized. A window on another Space hides the border and cursor, and the
+  step shows in a pill at the bottom of the screen.
 - **Your mouse in background mode.** A borrowed mouse click moves the real
   cursor for a few hundred ms and puts it back.
 
@@ -378,4 +384,5 @@ page in `site/` at http://localhost:8791.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). mx contains no third-party code.
+MIT. See [LICENSE](LICENSE). The background cursor's shape is
+from Kibo UI (MIT); see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

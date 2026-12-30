@@ -31,9 +31,9 @@ There, permissions go to mx itself, not Claude.
 4. Act by ref (`mx click --app Mail --ref e12`; fill, key and read take
    `--ref` too), or by `--role button --name Save`, which waits up to 3 s
    for the element to appear. Role and name let you plan across screens.
-5. Read each result. Actions wait for the window to settle and print only
-   what changed (`+` added, `-` removed, `~` changed), or a fresh snapshot
-   when the window changed. Don't snapshot after every step.
+5. Read each result. Actions settle and print what changed (`+` added, `-`
+   removed, `~` changed), or a snapshot if the window changed. Don't snapshot
+   after every step. Late web changes open the next reply.
 6. `mx done --summary "<one line>"` when the job is finished.
 
 ## Work in few calls
@@ -62,8 +62,8 @@ switches it.
   cursor included. Before a borrow mx waits for the user to stop typing
   (up to 3 s). If they don't, the step fails with "the user is typing";
   wait a moment and retry that step once, and if it fails again tell the
-  user or switch to `front`. A border with a spinner and the current step
-  marks the app's window. Use this unless
+  user or switch to `front`. A border and a cursor with the current step
+  mark the app's window. Use this unless
   the user asks to see the work: "get the details from Slack and send them
   to Sam" runs in the background.
 - `front`: the user wants to see it ("show me", "do it in front of me",

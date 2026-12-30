@@ -39,7 +39,7 @@ extension Tools {
             guard !view.isNull, view.width >= 1, view.height >= 1 else { throw MXError("\(describe(n)) is not on screen") }
             what = "\(ctx.st.refs.first { CFEqual($0.value.el, n.el) }?.key ?? "") \(displayRole(n)) in \(what)"
         }
-        show("Screenshot", at: view)
+        show("Screenshot", at: view, look: true)
         // Self-test only: `_with_overlay` keeps mx's border and pill in a full capture, and
         // `_fake_capture_hang` makes the capture never answer (to test the timeout).
         let hang = args["_fake_capture_hang"] as? Bool ?? false

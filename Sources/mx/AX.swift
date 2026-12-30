@@ -349,42 +349,81 @@ func logSnapshotChoice(sameWindow: Bool, before: Int, after: Int, settled: Doubl
     FileHandle.standardError.write("mx: \(why); elements \(before) -> \(after); \(settle)\n".data(using: .utf8)!)
 }
 
-/// Only clicks change titles (a view switch), so only they wait for a lagging title.
-/// Fills and keys never do, and paying 700 ms on each of them made typing slow.
+/// Only clicks change titles (a view switch), so only after them does the next call wait for
+/// a lagging title, and only in web content (see isWeb and Tools.lateChanges).
 func titleWaitFor(_ action: String) -> Bool { action == "click" }
 
-/// Title wait per batch step: off between steps, and on for the final settle only
-/// when some step was a click.
-func batchTitleWaits(_ actions: [String]) -> [Bool] {
-    actions.indices.map { $0 == actions.count - 1 && actions.contains(where: titleWaitFor) }
-}
+/// A web page's title can change well after its tree does (a view switch in a browser or an
+/// Electron app). A native window sets its title along with its content, so it doesn't wait.
+func isWeb(_ nodes: [Node]) -> Bool { nodes.contains { $0.role == "AXWebArea" } }
 
-/// The settle loop, with the clock, sleep and sampling injected so it can be tested.
-/// Settled means the tree and the title are both unchanged for 100 ms. With `titleWait`,
-/// if the tree changed (against `base`) but the title did not, mx keeps watching the title
-/// for up to 700 ms more and returns as soon as it changes. Never longer than 3 s.
-/// Returns the elapsed time.
-func settleLoop(base: (tree: [String], title: String)?, titleWait: Bool, clock: () -> Double,
-                sleep: (Double) -> Void, sample: () -> (tree: [String], title: String)) -> Double {
+/// The settle loop, with the clock, wait and sampling injected so it can be tested.
+/// `wait` sleeps for the given time, or, when the app says something changed, until it goes
+/// quiet (see ChangeWatcher), and then returns true: a changed sample after that is final.
+/// Apps that say nothing are polled: settled means the tree and the title are both unchanged
+/// for 100 ms, or for `patience` while nothing has changed at all (against `base`). Never
+/// longer than 3 s. Returns the elapsed time.
+func settleLoop(base: (tree: [String], title: String)?, patience: Double = 0.1, clock: () -> Double,
+                wait: (Double) -> Bool, sample: () -> (tree: [String], title: String)) -> Double {
     let t0 = clock()
-    var last = sample(), lastChange = t0
-    let start = base ?? last
-    var treeChanged = last.tree != start.tree, titleChanged = last.title != start.title
+    let start = base ?? sample()
+    var last = start, lastChange = t0
+    var changed = false
     while clock() - t0 < 3 {
-        sleep(0.025)
+        let notified = wait(0.025)
         let s = sample()
         let quiet = clock() - lastChange
-        if s.tree != last.tree { treeChanged = true }
-        if s.title != last.title {
-            titleChanged = true
-            // Watching for title lag with a quiet tree: the title just arrived, so we're done.
-            if s.tree == last.tree && treeChanged && quiet >= 0.1 { return clock() - t0 }
-        }
-        if s != last { last = s; lastChange = clock(); continue }
-        let waitTitle = titleWait && treeChanged && !titleChanged ? 0.7 : 0
-        if quiet >= 0.1 + waitTitle { return clock() - t0 }
+        if notified && s != start { return clock() - t0 }
+        if s != last { changed = true; last = s; lastChange = clock(); continue }
+        if quiet >= (changed ? 0.1 : patience) { return clock() - t0 }
     }
     return clock() - t0
+}
+
+/// Hears an app's accessibility notifications, so a settle can react to a change instead of
+/// polling for it. Create it before the action and wait on the same thread: notifications
+/// that arrive in between queue up. An app that can't be observed is only slept on.
+final class ChangeWatcher {
+    private var observer: AXObserver?
+    private var heard = false
+
+    init(_ app: NSRunningApplication, _ appEl: AXUIElement) {
+        var o: AXObserver?
+        guard AXObserverCreate(app.processIdentifier, { _, _, _, ref in
+            Unmanaged<ChangeWatcher>.fromOpaque(ref!).takeUnretainedValue().heard = true
+        }, &o) == .success, let o else { return }
+        for n in [kAXValueChangedNotification, kAXTitleChangedNotification, kAXCreatedNotification, kAXUIElementDestroyedNotification,
+                  kAXLayoutChangedNotification, kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
+                  kAXSelectedChildrenChangedNotification, kAXSelectedRowsChangedNotification] {
+            // An app too busy to answer would cost the messaging timeout for each one.
+            if AXObserverAddNotification(o, appEl, n as CFString, Unmanaged.passUnretained(self).toOpaque()) == .cannotComplete { return }
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(o), .defaultMode)
+        observer = o
+    }
+
+    deinit {
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode) }
+    }
+
+    /// Sleeps for `seconds`. If a notification comes, waits instead until none has come for
+    /// 50 ms, and returns true; false when the app is still sending them after 250 ms.
+    func wait(_ seconds: Double) -> Bool {
+        guard observer != nil else { usleep(UInt32(seconds * 1e6)); return false }
+        guard listen(seconds) else { return false }
+        let end = now() + 0.25
+        while listen(0.05) { if now() > end { return false } }
+        return true
+    }
+
+    /// True as soon as a notification comes, one already queued included; false after `seconds`.
+    func listen(_ seconds: Double) -> Bool {
+        guard observer != nil else { return false }
+        heard = false
+        let end = now() + seconds
+        repeat { CFRunLoopRunInMode(.defaultMode, max(0, end - now()), true) } while !heard && now() < end
+        return heard
+    }
 }
 
 /// The diff, plus `title: <new title>` when the title changed.
@@ -394,6 +433,8 @@ func changeReport(_ before: [Line], _ after: [Line], oldTitle: String, newTitle:
 }
 
 // MARK: - Windows
+
+func sameElements(_ a: [AXUIElement], _ b: [AXUIElement]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { CFEqual($0, $1) } }
 
 func windowTitle(_ w: AXUIElement) -> String { copyAttr(w, kAXTitleAttribute) as? String ?? "" }
 

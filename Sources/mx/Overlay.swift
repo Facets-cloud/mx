@@ -4,6 +4,8 @@
 // Callable from any thread; all drawing happens on the main thread.
 // The step tag shows in one place only: showing the pointer hides the pill (the
 // border stays), and drawing the pill hides the pointer. Every tag starts "mx · ".
+// That is front and watch modes; in background mode Indicator draws the step, on its own
+// cursor at the target window's depth or in the pill.
 // Without done, everything hides `idleHide` seconds after the last call; when the
 // client goes away (stdin EOF), at once.
 import AppKit
@@ -108,7 +110,7 @@ final class Overlay {
     func debugTags() -> String {
         DispatchQueue.main.sync {
             let tag = window?.isVisible == true && window!.alphaValue > 0 ? tagText.string as? String : nil
-            return "pointer: \(tag ?? "-")\npill: \(indicator.shownText ?? "-")"
+            return "pointer: \(tag ?? indicator.cursorText ?? "-")\npill: \(indicator.shownText ?? "-")"
         }
     }
 
@@ -117,6 +119,7 @@ final class Overlay {
     private let indicator = Indicator()
     private var waveStep: String?  // what the pill shows when no toast is up
     private var waveToast: String?
+    private var halted = false  // the cursor shows a halt, which outlasts the call
     private var waveStepClear: DispatchWorkItem?
     private var waveToastClear: DispatchWorkItem?
     private var expiry: DispatchWorkItem?
@@ -131,21 +134,43 @@ final class Overlay {
         }
     }
 
-    /// Background mode: the current step tag in the pill. A nil step goes back to
-    /// `mx · <title>` after 1.2 s, the way idle does for the pointer.
-    func status(title: String, step: String?) {
+    /// Background mode: the current step, on the cursor at `axFrame`'s center (nil: where it
+    /// is) or in the pill. `look` is a step that only reads: the cursor's first one of a
+    /// session shows just its name. A nil step leaves the pointer alone, and the pill at
+    /// `mx · <title>`, after 1.2 s, the way idle does for the pointer.
+    func status(title: String, step: String?, at axFrame: CGRect? = nil, click: Bool = false, look: Bool = false) {
         DispatchQueue.main.async {
             if self.closed { return }
             self.waveStepClear?.cancel()
             self.armIdleHide()  // a call is running or just ended
             if let step {
+                let first = self.waveStep == nil
+                self.halted = false
+                self.indicator.point(at: axFrame.map { Overlay.cocoa(CGPoint(x: $0.midX, y: $0.midY)) },
+                                     Cursor.Bubble(step: look && first ? nil : step), click: click)
                 self.waveStep = step
                 self.drawWave()
             } else {
-                let item = DispatchWorkItem { self.waveStep = "mx · \(title)"; self.drawWave() }
+                let item = DispatchWorkItem {
+                    if !self.halted { self.indicator.point(at: nil, nil) }
+                    self.waveStep = "mx · \(title)"
+                    self.drawWave()
+                }
                 self.waveStepClear = item
                 if self.waveStep == nil { item.perform() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item) }
             }
+        }
+    }
+
+    /// Background mode: the call ended without doing its step. The cursor says what needs a
+    /// yes (`asking`) or what went wrong, at the element, until the next step.
+    func halt(asking: Bool, _ text: String, at axFrame: CGRect?) {
+        DispatchQueue.main.async {
+            if self.closed { return }
+            self.halted = true
+            self.indicator.point(at: axFrame.map { Overlay.cocoa(CGPoint(x: $0.midX, y: $0.midY)) },
+                                 Cursor.Bubble(look: asking ? .asking : .stopped, step: text))
+            self.drawWave()
         }
     }
 

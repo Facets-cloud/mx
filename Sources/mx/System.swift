@@ -453,6 +453,7 @@ extension Tools {
         func enabled() -> Bool { copyAttr(leaf, kAXEnabledAttribute) as? Bool ?? true }
         // A background app disables items that need its key window; only a disabled item
         // in a frontmost app is really disabled.
+        attempt = ("Menu \(pathText)", nil)
         if !(args["confirm"] as? Bool ?? false), isDangerous(titles.last!) {
             throw MXError("refused: \(pathText) looks like it deletes, erases, restarts, shuts down, logs out or similar. Ask the user first; if they agree, call again with confirm=true.", rule: "confirm gate")
         }
@@ -816,7 +817,7 @@ extension Tools {
             if let inner = walk(n.el).first(where: { $0.role == "AXScrollArea" }) { return inner.el }
             throw MXError("\(describe(n)) is not in a scroll area")
         }
-        guard let first = try ctx.nodes().first(where: { $0.role == "AXScrollArea" }) else {
+        guard let first = try ctx.walk().nodes.first(where: { $0.role == "AXScrollArea" }) else {
             throw MXError("no scroll area in \(ctx.name) (scope \(ctx.scope.rawValue)\(ctx.scope == .window ? "" : "; pass scope window"))")
         }
         return first.el
@@ -866,7 +867,7 @@ extension Tools {
             }
             let source = try dragEnd(from, fromRef, "source")
             _ = try dragEnd(to, toRef, "drop target")
-            showMouse("Drag", at: CGRect(x: from.x - 1, y: from.y - 1, width: 2, height: 2))
+            show("Drag", at: CGRect(x: from.x - 1, y: from.y - 1, width: 2, height: 2), click: true)
             let saved = CGEvent(source: nil)?.location
             func ev(_ type: CGEventType, _ p: CGPoint) {
                 CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)?.postHID()
